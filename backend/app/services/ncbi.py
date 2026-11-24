@@ -5,7 +5,7 @@ from threading import Lock
 
 import requests
 from dotenv import load_dotenv
-
+import re
 
 # Cargar variables del archivo .env
 load_dotenv()
@@ -662,4 +662,68 @@ def obtener_secuencias_proteinas(gene_id: str) -> dict:
         "total_proteinas": len(secuencias),
         "secuencias": secuencias,
         "fuente": "NCBI Protein - EFetch FASTA"
+    }
+
+def obtener_secuencia_mrna(accesion: str) -> dict:
+    """
+    Recupera la secuencia FASTA de un transcrito RefSeq
+    de tipo mRNA desde NCBI.
+
+    Acepta accesiones NM_ (RefSeq curado) y XM_
+    (RefSeq predicho).
+    """
+
+    accesion = accesion.strip().upper()
+
+    # Validar que sea una accesión RefSeq de mRNA.
+    if not re.fullmatch(r"(NM|XM)_\d+(\.\d+)?", accesion):
+        raise ValueError(
+            "La accesión debe corresponder a un transcrito "
+            "RefSeq de tipo mRNA (NM_ o XM_)."
+        )
+
+    # Consultar la secuencia en NCBI Nucleotide.
+    fasta = _consultar_ncbi_texto(
+        "efetch",
+        {
+            "db": "nuccore",
+            "id": accesion,
+            "rettype": "fasta",
+        }
+    )
+
+    if not fasta.strip():
+        raise ValueError(
+            "NCBI no devolvió una secuencia para esta accesión."
+        )
+
+    # Interpretar el registro FASTA.
+    lineas = fasta.strip().splitlines()
+
+    if not lineas or not lineas[0].startswith(">"):
+        raise RuntimeError(
+            "NCBI no devolvió la secuencia en formato FASTA válido."
+        )
+
+    encabezado = lineas[0][1:].strip()
+
+    secuencia = "".join(
+        linea.strip()
+        for linea in lineas[1:]
+        if linea.strip()
+    ).upper()
+
+    if not secuencia:
+        raise ValueError(
+            "El registro de NCBI no contiene una secuencia."
+        )
+
+    return {
+        "accesion_solicitada": accesion,
+        "encabezado": encabezado,
+        "secuencia": secuencia,
+        "fasta": f">{encabezado}\n{secuencia}",
+        "longitud": len(secuencia),
+        "tipo_secuencia": "mRNA",
+        "fuente": "NCBI RefSeq - Nucleotide EFetch",
     }

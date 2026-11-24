@@ -4,6 +4,7 @@ import {
   obtenerSecuenciasProteinas,
   obtenerDetalleGenomico,
   obtenerAnotacionesProteinas,
+  obtenerSecuenciaMrna,
 } from '../services/api'
 
 // --------------------------------------------------
@@ -442,6 +443,13 @@ export default function Ncbi() {
   const [errorSecuencias, setErrorSecuencias] = useState('')
   const [accesionSecuenciaActiva, setAccesionSecuenciaActiva] = useState('')
 
+  // Estados independientes para las secuencias de mRNA
+  const [accesionMrnaActiva, setAccesionMrnaActiva] = useState('')
+  const [secuenciaMrna, setSecuenciaMrna] = useState(null)
+  const [cargandoMrna, setCargandoMrna] = useState(false)
+  const [errorMrna, setErrorMrna] = useState('')
+  const [avisoCopiaMrna, setAvisoCopiaMrna] = useState('')
+
   const [anotaciones, setAnotaciones] = useState(null)
   const [cargandoUniprot, setCargandoUniprot] = useState(false)
   const [errorUniprot, setErrorUniprot] = useState('')
@@ -464,6 +472,12 @@ export default function Ncbi() {
     setDetalleGenomico(null)
     setSecuencias([])
     setAnotaciones(null)
+
+    setAccesionMrnaActiva('')
+    setSecuenciaMrna(null)
+    setCargandoMrna(false)
+    setErrorMrna('')
+    setAvisoCopiaMrna('')
 
     setCargandoGenoma(false)
     setCargandoSecuencias(false)
@@ -522,6 +536,12 @@ export default function Ncbi() {
     setAnotaciones(null)
     setAccesionUniprotActiva('')
 
+    setAccesionMrnaActiva('')
+    setSecuenciaMrna(null)
+    setCargandoMrna(false)
+    setErrorMrna('')
+    setAvisoCopiaMrna('')
+
     setErrorGenoma('')
     setErrorSecuencias('')
     setErrorUniprot('')
@@ -534,7 +554,20 @@ export default function Ncbi() {
     obtenerDetalleGenomico(gen.gene_id)
       .then((res) => {
         if (consultaActual !== idConsulta.current) return
-        setDetalleGenomico(obtenerResultado(res))
+
+        const datos = obtenerResultado(res)
+        setDetalleGenomico(datos)
+
+        const transcritosCompatibles = (datos?.transcritos || []).filter(
+          (t) => /^(NM|XM)_\d+(\.\d+)?$/i.test(t.accesion || '')
+        )
+
+        // Priorizar NM_ (curados); si no hay, seleccionar XM_ (predichos).
+        const transcritoPreferido =
+          transcritosCompatibles.find((t) => t.accesion.startsWith('NM_')) ||
+          transcritosCompatibles[0]
+
+        setAccesionMrnaActiva(transcritoPreferido?.accesion || '')
       })
       .catch((err) => {
         if (consultaActual !== idConsulta.current) return
@@ -619,6 +652,12 @@ export default function Ncbi() {
     setErrorSecuencias('')
     setErrorUniprot('')
     setAvisoCopia('')
+
+    setAccesionMrnaActiva('')
+    setSecuenciaMrna(null)
+    setCargandoMrna(false)
+    setErrorMrna('')
+    setAvisoCopiaMrna('')
   }
 
   async function copiarSecuencia() {
@@ -649,6 +688,63 @@ export default function Ncbi() {
     }
   }
 
+  // Recuperar la secuencia FASTA del transcrito mRNA seleccionado
+  async function consultarMrna() {
+    if (!accesionMrnaActiva) {
+      setErrorMrna('Selecciona un transcrito de mRNA válido.')
+      return
+    }
+
+    const consultaActual = idConsulta.current
+
+    setCargandoMrna(true)
+    setErrorMrna('')
+    setSecuenciaMrna(null)
+    setAvisoCopiaMrna('')
+
+    try {
+      const respuesta = await obtenerSecuenciaMrna(accesionMrnaActiva)
+
+      if (consultaActual !== idConsulta.current) return
+
+      setSecuenciaMrna(obtenerResultado(respuesta))
+    } catch (err) {
+      if (consultaActual !== idConsulta.current) return
+
+      setErrorMrna(
+        obtenerMensajeError(
+          err,
+          'No fue posible recuperar la secuencia de mRNA desde NCBI.'
+        )
+      )
+    } finally {
+      if (consultaActual === idConsulta.current) {
+        setCargandoMrna(false)
+      }
+    }
+  }
+
+  // Copiar el encabezado y la secuencia FASTA completos
+  async function copiarMrna() {
+    if (!secuenciaMrna?.fasta) return
+
+    try {
+      if (!navigator.clipboard?.writeText) {
+        throw new Error('El navegador no permite acceder al portapapeles.')
+      }
+
+      await navigator.clipboard.writeText(secuenciaMrna.fasta)
+      setAvisoCopiaMrna(
+        `FASTA de ${secuenciaMrna.accesion_solicitada} copiado correctamente.`
+      )
+      window.setTimeout(() => setAvisoCopiaMrna(''), 3000)
+    } catch (err) {
+      setAvisoCopiaMrna(
+        obtenerMensajeError(err, 'No fue posible copiar el FASTA.')
+      )
+    }
+  }
+
   // Mapeo de correspondencias RefSeq <-> UniProt
   const mapaRefseqAUniprot = useMemo(() => {
     const mapa = {}
@@ -667,6 +763,10 @@ export default function Ncbi() {
   }, [anotaciones])
 
   const coordenadaPrincipal = detalleGenomico?.coordenadas_genomicas?.[0]
+
+  const transcritosMrna = (detalleGenomico?.transcritos || []).filter(
+    (t) => /^(NM|XM)_\d+(\.\d+)?$/i.test(t.accesion || '')
+  )
 
   const secuenciaSeleccionada =
     secuencias.find((s) => s.accesion === accesionSecuenciaActiva) ||
@@ -1051,7 +1151,164 @@ export default function Ncbi() {
             </div>
           </div>
 
-          {/* 2. BLOQUE DE SECUENCIAS PROTEICAS (SELECTOR + RELACIÓN UNIPROT) */}
+          {/* 2. BLOQUE DE SECUENCIAS DE mRNA */}
+          <div className="card border-0 shadow-sm">
+            <div className="card-body p-4">
+              <div className="mb-3">
+                <h5 className="fw-bold mb-1">
+                  <i className="fas fa-dna me-2 text-primary"></i>
+                  Secuencias de mRNA (NCBI RefSeq)
+                </h5>
+                <p className="small text-secondary mb-0">
+                  Selecciona un transcrito RefSeq para recuperar su secuencia
+                  nucleotídica en formato FASTA y utilizarla posteriormente en
+                  el Detector de Variantes Genéticas.
+                </p>
+              </div>
+
+              {cargandoGenoma ? (
+                <div className="small text-secondary">
+                  Esperando la información de los transcritos...
+                </div>
+              ) : transcritosMrna.length > 0 ? (
+                <>
+                  <div className="row g-2 align-items-end mb-3">
+                    <div className="col-12 col-lg-9">
+                      <label className="form-label small fw-semibold">
+                        Transcrito RefSeq
+                      </label>
+                      <select
+                        className="form-select"
+                        value={accesionMrnaActiva}
+                        disabled={cargandoMrna}
+                        onChange={(e) => {
+                          setAccesionMrnaActiva(e.target.value)
+                          setSecuenciaMrna(null)
+                          setErrorMrna('')
+                          setAvisoCopiaMrna('')
+                        }}
+                      >
+                        {transcritosMrna.map((t) => (
+                          <option key={t.accesion} value={t.accesion}>
+                            {t.accesion} — {t.nombre || 'Transcrito RefSeq'} (
+                            {t.accesion.startsWith('NM_')
+                              ? 'Curado'
+                              : 'Predicho'}
+                            )
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div className="col-12 col-lg-3">
+                      <button
+                        type="button"
+                        className="btn btn-primary w-100"
+                        onClick={consultarMrna}
+                        disabled={!accesionMrnaActiva || cargandoMrna}
+                      >
+                        {cargandoMrna ? (
+                          <>
+                            <span className="spinner-border spinner-border-sm me-2"></span>
+                            Consultando...
+                          </>
+                        ) : (
+                          <>
+                            <i className="fas fa-download me-2"></i>
+                            Consultar mRNA
+                          </>
+                        )}
+                      </button>
+                    </div>
+                  </div>
+
+                  {errorMrna && (
+                    <div className="alert alert-warning small">
+                      <strong>Error:</strong> {errorMrna}
+                    </div>
+                  )}
+
+                  {avisoCopiaMrna && (
+                    <div className="alert alert-success small py-2">
+                      {avisoCopiaMrna}
+                    </div>
+                  )}
+
+                  {secuenciaMrna && (
+                    <div className="mt-3">
+                      <div className="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-2">
+                        <div className="small">
+                          <strong className="font-monospace text-primary">
+                            {secuenciaMrna.accesion_solicitada}
+                          </strong>
+                          <span className="badge bg-secondary ms-2">
+                            {secuenciaMrna.longitud} nt
+                          </span>
+                        </div>
+                        <div className="d-flex flex-wrap gap-2">
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-outline-secondary"
+                            onClick={copiarMrna}
+                          >
+                            <i className="fas fa-copy me-1"></i>
+                            Copiar FASTA
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-outline-primary"
+                            onClick={() => {
+                              const enlace = document.createElement('a')
+                              const archivo = new Blob(
+                                [secuenciaMrna.fasta],
+                                { type: 'text/plain;charset=utf-8' }
+                              )
+                              const url = URL.createObjectURL(archivo)
+                              enlace.href = url
+                              enlace.download = `${secuenciaMrna.accesion_solicitada}.fasta`
+                              document.body.appendChild(enlace)
+                              enlace.click()
+                              document.body.removeChild(enlace)
+                              window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+                            }}
+                          >
+                            <i className="fas fa-file-download me-1"></i>
+                            Descargar .fasta
+                          </button>
+                        </div>
+                      </div>
+
+                      <pre
+                        className="bg-dark text-light rounded p-3 mb-0 small font-monospace"
+                        style={{
+                          maxHeight: '220px',
+                          overflowY: 'auto',
+                          whiteSpace: 'pre-wrap',
+                          wordBreak: 'break-all',
+                        }}
+                      >
+                        {secuenciaMrna.fasta}
+                      </pre>
+
+                      <div className="alert alert-info small mt-3 mb-0">
+                        <strong>Importante:</strong> esta secuencia corresponde
+                        al mRNA completo y puede contener regiones UTR además de
+                        la región codificante (CDS). Antes de analizar las
+                        consecuencias sobre la proteína, será necesario
+                        identificar correctamente los límites de la CDS.
+                      </div>
+                    </div>
+                  )}
+                </>
+              ) : (
+                <p className="text-secondary small mb-0">
+                  No se encontraron transcritos NM_ o XM_ compatibles con la
+                  consulta de secuencias de mRNA para este gen.
+                </p>
+              )}
+            </div>
+          </div>
+
+          {/* 3. BLOQUE DE SECUENCIAS PROTEICAS (SELECTOR + RELACIÓN UNIPROT) */}
           <div className="card border-0 shadow-sm">
             <div className="card-body p-4">
               <div className="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3">

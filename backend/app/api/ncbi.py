@@ -4,7 +4,8 @@ from pydantic import BaseModel, Field
 from app.services.ncbi import (
     buscar_genes,
     obtener_detalle_genomico,
-    obtener_secuencias_proteinas
+    obtener_secuencias_proteinas,
+    obtener_secuencia_mrna
 )
 
 from app.core.dependencies import get_current_user
@@ -162,6 +163,39 @@ def consultar_anotaciones_proteinas(
             "mensaje": "Anotaciones proteicas recuperadas correctamente.",
             "gene_id": gene_id,
             "simbolo": detalle.get("simbolo"),
+            "resultado": resultado
+        }
+
+    except ValueError as error:
+        raise HTTPException(
+            status_code=400,
+            detail=str(error)
+        )
+
+    except RuntimeError as error:
+        raise HTTPException(
+            status_code=502,
+            detail=str(error)
+        )
+
+
+@router.get("/transcritos/{accesion}/secuencia")
+def consultar_secuencia_mrna(
+    accesion: str,
+    usuario: User = Depends(get_current_user)
+):
+    """
+    Recupera la secuencia FASTA de un transcrito
+    RefSeq de tipo mRNA.
+
+    Requiere autenticación mediante JWT.
+    """
+
+    try:
+        resultado = obtener_secuencia_mrna(accesion)
+
+        return {
+            "mensaje": "Secuencia de mRNA recuperada correctamente.",
             "resultado": resultado
         }
 

@@ -7,6 +7,7 @@ from app.db.database import verificar_conexion, engine
 from app.api.auth import router as auth_router
 from app.api.ncbi import router as ncbi_router
 from app.api.diabetes import router as diabetes_router
+from app.api.variantes import router as variantes_router
 
 app = FastAPI(
     title="BioGenAnalyzer API",
@@ -28,6 +29,7 @@ app.add_middleware(
 app.include_router(auth_router)
 app.include_router(ncbi_router)
 app.include_router(diabetes_router)
+app.include_router(variantes_router)
 
 # Endpoint principal
 @app.get("/")

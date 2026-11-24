@@ -97,6 +97,21 @@ export function obtenerAnotacionesProteinas(geneId) {
   })
 }
 
+// Consultar la secuencia de mRNA de un transcrito RefSeq
+export function obtenerSecuenciaMrna(accesion) {
+  const token = sessionStorage.getItem('access_token')
+
+  return solicitar(
+    `/ncbi/transcritos/${encodeURIComponent(accesion)}/secuencia`,
+    {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${token}`,
+      },
+    }
+  )
+}
+
 // Realizar predicción de diabetes mediante Machine Learning
 export function predecirDiabetes(datosPrediccion) {
   const token = sessionStorage.getItem('access_token')
@@ -108,4 +123,20 @@ export function predecirDiabetes(datosPrediccion) {
     },
     body: JSON.stringify(datosPrediccion),
   })
+}
+
+
+export function analizarVariantes(secuenciaReferencia, secuenciaMuestra) {
+  const token = sessionStorage.getItem('access_token')
+
+  return solicitar('/api/variantes/analizar', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({
+      secuencia_referencia: secuenciaReferencia,
+      secuencia_muestra: secuenciaMuestra,
+    }),
+  }).then((datos) => datos.resultado)
 }
