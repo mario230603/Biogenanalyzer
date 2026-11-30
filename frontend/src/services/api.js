@@ -126,7 +126,12 @@ export function predecirDiabetes(datosPrediccion) {
 }
 
 
-export function analizarVariantes(secuenciaReferencia, secuenciaMuestra) {
+// Realizar análisis de variantes genéticas
+export function analizarVariantes(
+  secuenciaReferencia,
+  secuenciaMuestra,
+  opciones = {}
+) {
   const token = sessionStorage.getItem('access_token')
 
   return solicitar('/api/variantes/analizar', {
@@ -137,6 +142,7 @@ export function analizarVariantes(secuenciaReferencia, secuenciaMuestra) {
     body: JSON.stringify({
       secuencia_referencia: secuenciaReferencia,
       secuencia_muestra: secuenciaMuestra,
+      ...opciones,
     }),
   }).then((datos) => datos.resultado)
 }
