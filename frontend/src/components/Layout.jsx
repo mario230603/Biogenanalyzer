@@ -125,7 +125,7 @@ export default function Layout() {
                 className="fas fa-dna me-2"
                 style={{ width: '20px' }}
               ></i>
-              Análisis de secuencias
+              Análisis de Variantes
             </NavLink>
 
             <NavLink

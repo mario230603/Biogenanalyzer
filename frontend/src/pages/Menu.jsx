@@ -7,9 +7,9 @@ export default function Menu() {
   // Información de las tarjetas del menú principal.
   const funciones = [
     {
-      titulo: 'Análisis de secuencias',
+      titulo: 'Análisis de Variantes Genéticas',
       descripcion:
-        'Analiza secuencias en formato FASTA para obtener composición nucleotídica, ORFs y traducción proteica.',
+        'Compara secuencias de ADN, identifica sustituciones, inserciones y deleciones, y analiza sus posibles consecuencias sobre las proteínas.',
       imagen: '/analisis.jpg',
       ruta: '/analisis',
     },
@@ -21,9 +21,9 @@ export default function Menu() {
       ruta: '/riesgo',
     },
     {
-      titulo: 'Análisis Génico y Proteico',
+      titulo: 'Consulta y Análisis Genómico y Proteico',
       descripcion:
-        'Consulta información genética mediante identificadores de genes y la API de NCBI.',
+        'Consulta genes, secuencias y anotaciones funcionales mediante bases de datos y servicios bioinformáticos como NCBI y UniProt.',
       imagen: '/ncbi.webp',
       ruta: '/ncbi',
     },
@@ -64,8 +64,10 @@ export default function Menu() {
             </h1>
 
             <p className="fs-5 text-secondary mb-0">
-              Herramienta bioinformática de consulta, análisis
-              de secuencias y predicción de riesgo en salud.
+             Plataforma bioinformática para el análisis de variantes
+            genéticas, la consulta de información genómica y proteica,
+            y la estimación experimental del riesgo de diabetes
+            mediante Machine Learning.
             </p>
           </div>
         </Card.Body>
@@ -76,7 +78,7 @@ export default function Menu() {
         className="mb-4 fw-bold"
         style={{ color: '#0b1b4d' }}
       >
-        Funciones
+        Módulos de la plataforma
       </h2>
 
       <Row className="g-4">

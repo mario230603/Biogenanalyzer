@@ -1,9 +1,10 @@
-
+import { useEffect } from 'react'
 import {
   BrowserRouter,
   Routes,
   Route,
   Navigate,
+  useNavigate,
 } from 'react-router-dom'
 
 import Login from './pages/Login'
@@ -16,9 +17,25 @@ import Analisis from './pages/Analisis'
 import Riesgo from './pages/Riesgo'
 import Ncbi from './pages/Ncbi'
 
+// Redirige al login cuando api.js detecta que la sesión expiró.
+function EscuchaSesionExpirada() {
+  const navigate = useNavigate()
+
+  useEffect(() => {
+    const alExpirar = () => navigate('/login', { replace: true })
+
+    window.addEventListener('sesion-expirada', alExpirar)
+    return () => window.removeEventListener('sesion-expirada', alExpirar)
+  }, [navigate])
+
+  return null
+}
+
 function App() {
   return (
     <BrowserRouter>
+      <EscuchaSesionExpirada />
+
       <Routes>
         {/* Rutas públicas */}
         <Route path="/" element={<Navigate to="/login" replace />} />

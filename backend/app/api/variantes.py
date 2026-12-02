@@ -1,12 +1,22 @@
-
-from typing import Literal
+import logging
+import threading
+import time
+from collections import defaultdict, deque
+from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from app.core.dependencies import get_current_user
 from app.models.user import User
-from app.services.variantes import analizar_variantes
+from app.services.variantes import (
+    LONGITUD_MAXIMA,
+    ErrorDeAnalisis,
+    MetodoNoImplementado,
+    analizar_variantes,
+)
+
+logger = logging.getLogger(__name__)
 
 
 # ============================================================
@@ -18,23 +28,84 @@ router = APIRouter(
     tags=["Detector de variantes genéticas"]
 )
 
+# Margen para encabezados FASTA y saltos de línea. El límite real de
+# nucleótidos lo valida el servicio (LONGITUD_MAXIMA); este máximo solo
+# evita recibir cuerpos enormes antes de llegar a él.
+MARGEN_FORMATO = 1000
+LONGITUD_MAXIMA_TEXTO = LONGITUD_MAXIMA + MARGEN_FORMATO
+
+# Límite de tasa: solicitudes permitidas por usuario en una ventana.
+MAX_SOLICITUDES = 10
+VENTANA_SEGUNDOS = 60
+
 
 # ============================================================
-# 2. MODELO DE ENTRADA
+# 2. LÍMITE DE TASA (en memoria, por usuario)
+# ============================================================
+# Es por proceso: si ejecutas varios workers, cada uno cuenta aparte.
+# Para producción con varios workers conviene usar Redis (p. ej. slowapi).
+
+_solicitudes = defaultdict(deque)
+_candado = threading.Lock()
+
+
+def _identificar_usuario(usuario: User) -> str:
+    for atributo in ("id", "email", "username"):
+        valor = getattr(usuario, atributo, None)
+        if valor is not None:
+            return str(valor)
+    return "anonimo"
+
+
+def limitar_solicitudes(usuario: User = Depends(get_current_user)) -> User:
+    """Dependencia: autentica y aplica el límite de tasa al usuario."""
+    clave = _identificar_usuario(usuario)
+    ahora = time.monotonic()
+
+    with _candado:
+        registro = _solicitudes[clave]
+
+        while registro and ahora - registro[0] > VENTANA_SEGUNDOS:
+            registro.popleft()
+
+        if len(registro) >= MAX_SOLICITUDES:
+            espera = max(1, int(VENTANA_SEGUNDOS - (ahora - registro[0])))
+            raise HTTPException(
+                status_code=429,
+                detail=(
+                    "Has realizado demasiados análisis seguidos. "
+                    f"Intenta de nuevo en {espera} segundos."
+                ),
+                headers={"Retry-After": str(espera)},
+            )
+
+        registro.append(ahora)
+
+    return usuario
+
+
+# ============================================================
+# 3. MODELOS DE ENTRADA Y SALIDA
 # ============================================================
 
 class SolicitudAnalisis(BaseModel):
 
     secuencia_referencia: str = Field(
         min_length=1,
-        max_length=10000,
-        description="Secuencia de referencia en formato FASTA o texto."
+        max_length=LONGITUD_MAXIMA_TEXTO,
+        description=(
+            "Secuencia de referencia en formato FASTA o texto "
+            f"(máximo {LONGITUD_MAXIMA} nucleótidos)."
+        )
     )
 
     secuencia_muestra: str = Field(
         min_length=1,
-        max_length=10000,
-        description="Secuencia experimental en formato FASTA o texto."
+        max_length=LONGITUD_MAXIMA_TEXTO,
+        description=(
+            "Secuencia experimental en formato FASTA o texto "
+            f"(máximo {LONGITUD_MAXIMA} nucleótidos)."
+        )
     )
 
     tipo_analisis: Literal["basico", "avanzado"] = Field(
@@ -42,26 +113,30 @@ class SolicitudAnalisis(BaseModel):
         description="Nivel de análisis solicitado."
     )
 
-    metodo_cds: Literal["primer_atg", "manual", "refseq"] | None = Field(
+    # "refseq" se habilitará cuando esté implementado en el servicio.
+    metodo_cds: Literal["primer_atg", "manual"] | None = Field(
         default=None,
         description="Método utilizado para identificar la región codificante."
     )
 
     marco_lectura: Literal[1, 2, 3] | None = Field(
         default=None,
-        description="Marco de lectura: 1, 2 o 3."
+        description=(
+            "Marco de lectura (solo método manual). Desplaza el primer "
+            "codón respecto a inicio_cds: 1 = sin desplazamiento."
+        )
     )
 
     inicio_cds: int | None = Field(
         default=None,
         ge=1,
-        description="Posición inicial de la CDS en la secuencia de referencia."
+        description="Posición inicial de la CDS en la referencia (1-based)."
     )
 
     fin_cds: int | None = Field(
         default=None,
         ge=1,
-        description="Posición final de la CDS en la secuencia de referencia."
+        description="Posición final de la CDS en la referencia (1-based, inclusiva)."
     )
 
     model_config = ConfigDict(
@@ -111,50 +186,53 @@ class SolicitudAnalisis(BaseModel):
 
         elif self.metodo_cds == "primer_atg":
 
-            if self.marco_lectura is not None:
+            if any([
+                self.marco_lectura is not None,
+                self.inicio_cds is not None,
+                self.fin_cds is not None
+            ]):
                 raise ValueError(
-                    "El método primer_atg determina el marco "
-                    "a partir del ATG identificado."
-                )
-
-        elif self.metodo_cds == "refseq":
-
-            if self.inicio_cds is not None or self.fin_cds is not None:
-                raise ValueError(
-                    "El método RefSeq obtiene las coordenadas "
-                    "desde la anotación del transcrito."
+                    "El método primer_atg determina la CDS y el marco "
+                    "a partir del ATG identificado; no admite "
+                    "coordenadas ni marco manuales."
                 )
 
         return self
 
 
-# ============================================================
-# 3. ENDPOINT DE ANÁLISIS
-# ============================================================
+class RespuestaAnalisis(BaseModel):
+    mensaje: str
+    resultado: dict[str, Any]
 
-@router.post("/analizar")
+
+# ============================================================
+# 4. ENDPOINT DE ANÁLISIS
+# ============================================================
+# Se declara con "def" (no "async def") a propósito: el alineamiento
+# es CPU-bound y FastAPI lo ejecuta en un hilo, sin bloquear el
+# bucle de eventos.
+
+@router.post("/analizar", response_model=RespuestaAnalisis)
 def realizar_analisis(
     consulta: SolicitudAnalisis,
-    usuario: User = Depends(get_current_user)
+    usuario: User = Depends(limitar_solicitudes)
 ):
-
     """
     Compara una secuencia de referencia con una secuencia
     experimental.
 
     Análisis básico:
     - Alineamiento global.
-    - Sustituciones.
-    - Inserciones.
-    - Deleciones.
+    - Sustituciones, inserciones y deleciones.
 
     Análisis avanzado:
-    - Identificación de CDS.
-    - Traducción de secuencias.
-    - Comparación de proteínas.
+    - Identificación de CDS (primer ATG o coordenadas manuales).
+    - Traducción y comparación de proteínas (BLOSUM62).
+    - Localización de cada cambio en ADN y proteína.
     - Interpretación de consecuencias moleculares.
 
-    Requiere autenticación mediante JWT.
+    Requiere autenticación mediante JWT. Límite de
+    10 análisis por minuto y usuario.
     """
 
     try:
@@ -174,18 +252,27 @@ def realizar_analisis(
             "resultado": resultado
         }
 
-    except ValueError as error:
+    except MetodoNoImplementado as error:
 
+        raise HTTPException(
+            status_code=501,
+            detail=str(error)
+        )
+
+    except ErrorDeAnalisis as error:
+
+        # Errores atribuibles a los datos de entrada: su mensaje es
+        # seguro de mostrar al usuario.
         raise HTTPException(
             status_code=400,
             detail=str(error)
         )
 
-    except Exception as error:
+    except Exception:
 
-        print(
-            f"Error al realizar el análisis de variantes: {error}"
-        )
+        # Cualquier otro error (incluidos los ValueError internos de
+        # Biopython) se registra con traza y no se expone al cliente.
+        logger.exception("Error al realizar el análisis de variantes")
 
         raise HTTPException(
             status_code=500,

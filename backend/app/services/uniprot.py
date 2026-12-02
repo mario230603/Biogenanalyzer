@@ -48,10 +48,12 @@ def _normalizar_tipo_entrada(entry_type):
     }
 
 
+
 def mapear_refseq_uniprot(accesiones: list[str]) -> dict:
     """
     Relaciona accesiones RefSeq Protein con entradas UniProtKB.
-    Conserva las relaciones individuales y elimina pares duplicados.
+    Consulta los resultados mediante paginación para evitar
+    depender del endpoint stream.
     """
     accesiones = list(dict.fromkeys(
         acceso.strip()
@@ -69,8 +71,10 @@ def mapear_refseq_uniprot(accesiones: list[str]) -> dict:
             "No se pueden procesar más de 100000 accesiones."
         )
 
+    etapa = "envío del trabajo de mapeo"
+
     try:
-        # 1. Enviar el trabajo de mapeo.
+        # 1. Enviar el trabajo.
         respuesta = requests.post(
             f"{UNIPROT_BASE_URL}/idmapping/run",
             data={
@@ -78,7 +82,7 @@ def mapear_refseq_uniprot(accesiones: list[str]) -> dict:
                 "to": "UniProtKB",
                 "ids": ",".join(accesiones),
             },
-            timeout=TIMEOUT_UNIPROT,
+            timeout=(10, 60),
         )
         respuesta.raise_for_status()
 
@@ -89,21 +93,31 @@ def mapear_refseq_uniprot(accesiones: list[str]) -> dict:
                 "UniProt no devolvió un identificador de trabajo."
             )
 
-        # 2. Esperar a que finalice el mapeo.
+        # 2. Consultar el estado del trabajo.
+        etapa = "consulta del estado del mapeo"
+
         url_estado = (
             f"{UNIPROT_BASE_URL}/idmapping/status/{job_id}"
         )
-        url_resultados = None
 
-        for _ in range(MAX_INTENTOS_MAPEO):
+        url_resultados = None
+        tiempo_maximo = 120
+        tiempo_transcurrido = 0
+        intervalo = 3
+
+        while tiempo_transcurrido < tiempo_maximo:
             estado_respuesta = requests.get(
                 url_estado,
-                timeout=TIMEOUT_UNIPROT,
+                timeout=(10, 30),
                 allow_redirects=False,
             )
 
+            # UniProt puede responder con una redirección 303
+            # cuando los resultados ya están disponibles.
             if estado_respuesta.status_code == 303:
-                url_resultados = estado_respuesta.headers.get("Location")
+                url_resultados = (
+                    estado_respuesta.headers.get("Location")
+                )
                 break
 
             estado_respuesta.raise_for_status()
@@ -115,9 +129,11 @@ def mapear_refseq_uniprot(accesiones: list[str]) -> dict:
                 )
 
             if estado.get("jobStatus") == "FINISHED":
+                etapa = "obtención de la dirección de resultados"
+
                 respuesta_detalle = requests.get(
                     f"{UNIPROT_BASE_URL}/idmapping/details/{job_id}",
-                    timeout=TIMEOUT_UNIPROT,
+                    timeout=(10, 30),
                 )
                 respuesta_detalle.raise_for_status()
 
@@ -126,31 +142,70 @@ def mapear_refseq_uniprot(accesiones: list[str]) -> dict:
                 )
                 break
 
-            time.sleep(ESPERA_MAPEO)
+            time.sleep(intervalo)
+            tiempo_transcurrido += intervalo
 
         if not url_resultados:
             raise RuntimeError(
-                "UniProt tardó demasiado o no proporcionó "
-                "la dirección de los resultados."
+                "El trabajo de mapeo no terminó dentro "
+                "del tiempo máximo de espera."
             )
 
-        # Solicitar el conjunto completo de resultados.
+        # 3. Utilizar resultados paginados, no stream.
+        etapa = "descarga de los resultados del mapeo"
+
         url_resultados = url_resultados.replace(
-            "/results/",
             "/results/stream/",
+            "/results/",
         )
 
-        respuesta_resultados = requests.get(
-            url_resultados,
-            params={"format": "json"},
-            timeout=60,
-        )
-        respuesta_resultados.raise_for_status()
+        if "/results/" not in url_resultados:
+            url_resultados = (
+                f"{UNIPROT_BASE_URL}/idmapping/results/{job_id}"
+            )
 
-        datos = respuesta_resultados.json()
-        resultados = datos.get("results", [])
+        resultados = []
+        ids_fallidos = []
 
-        # 3. Construir las correspondencias.
+        parametros = {
+            "format": "json",
+            "size": 500,
+        }
+
+        while url_resultados:
+            respuesta_resultados = requests.get(
+                url_resultados,
+                params=parametros,
+                timeout=(10, 60),
+            )
+            respuesta_resultados.raise_for_status()
+
+            datos = respuesta_resultados.json()
+
+            resultados.extend(datos.get("results", []))
+            ids_fallidos.extend(datos.get("failedIds", []))
+
+            # Buscar la siguiente página en el encabezado Link.
+            url_siguiente = None
+            encabezado_link = respuesta_resultados.headers.get("Link")
+
+            if encabezado_link:
+                enlaces = requests.utils.parse_header_links(
+                    encabezado_link.replace(">,", ">, ")
+                )
+
+                for enlace in enlaces:
+                    if enlace.get("rel") == "next":
+                        url_siguiente = enlace.get("url")
+                        break
+
+            url_resultados = url_siguiente
+
+            # Los parámetros ya están incluidos en la URL
+            # de la siguiente página.
+            parametros = None
+
+        # 4. Construir las correspondencias.
         correspondencias = []
         pares_unicos = set()
 
@@ -167,7 +222,10 @@ def mapear_refseq_uniprot(accesiones: list[str]) -> dict:
                 accession_refseq = origen
 
             if isinstance(destino, dict):
-                accession_uniprot = destino.get("primaryAccession")
+                accession_uniprot = (
+                    destino.get("primaryAccession")
+                    or destino.get("id")
+                )
                 identificador = destino.get("uniProtkbId")
             else:
                 accession_uniprot = destino
@@ -207,23 +265,24 @@ def mapear_refseq_uniprot(accesiones: list[str]) -> dict:
             "total_sin_correspondencia": len(sin_correspondencia),
             "correspondencias": correspondencias,
             "accesiones_sin_correspondencia": sin_correspondencia,
+            "ids_fallidos_uniprot": ids_fallidos,
             "fuente": "UniProtKB - ID Mapping",
         }
 
-    except requests.exceptions.Timeout:
+    except requests.exceptions.Timeout as error:
         raise RuntimeError(
-            "UniProt tardó demasiado en responder."
-        )
+            f"Tiempo de espera agotado durante la {etapa}."
+        ) from error
 
-    except requests.exceptions.RequestException:
+    except requests.exceptions.RequestException as error:
         raise RuntimeError(
-            "No fue posible conectar con UniProt."
-        )
+            f"No fue posible conectar con UniProt durante la {etapa}."
+        ) from error
 
-    except ValueError:
+    except (ValueError, KeyError, TypeError) as error:
         raise RuntimeError(
-            "UniProt devolvió una respuesta no válida."
-        )
+            f"UniProt devolvió una respuesta no válida durante la {etapa}."
+        ) from error
 
 
 def _obtener_textos_comentario(comentario: dict) -> list[str]:
