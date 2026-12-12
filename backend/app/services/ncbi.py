@@ -223,37 +223,116 @@ def buscar_genes(
 
 
 # ==========================================================
-# PROTEÍNAS REFSEQ VINCULADAS A UN GEN (solo ELink)
+# PROTEÍNAS REFSEQ VINCULADAS A UN GEN
 # ==========================================================
-def obtener_proteinas_refseq_vinculadas(gene_id: str) -> list[dict]:
-    """
-    Devuelve las proteínas RefSeq vinculadas a un gen usando solo ELink
-    (una única llamada a NCBI).
-    """
-    _validar_gene_id(gene_id)
+PREFIJOS_PROTEINA = ("NP_", "XP_", "YP_", "WP_")
 
-    datos_enlace = _consultar_ncbi("elink", {
+
+def _ordenar_proteinas(accesiones) -> list[dict]:
+    """Sin duplicados, con las curadas (NP_) primero."""
+    unicas = list(dict.fromkeys(str(a) for a in accesiones if a))
+    unicas.sort(key=lambda a: (not a.startswith("NP_"), a))
+    return [
+        {"accesion": a, "base_datos": "NCBI RefSeq Protein"}
+        for a in unicas
+    ]
+
+
+def _proteinas_desde_xml(raiz: ET.Element) -> list[str]:
+    """Accesiones de proteína presentes en el registro del gen (EFetch)."""
+    accesiones = []
+
+    for comentario in raiz.iter("Gene-commentary"):
+        nodo = comentario.find("Gene-commentary_accession")
+        accesion = nodo.text.strip() if nodo is not None and nodo.text else ""
+
+        if accesion.startswith(PREFIJOS_PROTEINA):
+            accesiones.append(accesion)
+
+    return accesiones
+
+
+def _proteinas_por_elink(gene_id: str) -> list[str]:
+    datos = _consultar_ncbi("elink", {
+        "dbfrom": "gene",
+        "db": "protein",
         "id": gene_id,
         "linkname": "gene_protein_refseq",
         "cmd": "neighbor",
         "idtype": "acc",
     })
 
-    proteinas = {}
+    accesiones = []
+    for linkset in datos.get("linksets", []):
+        for base in linkset.get("linksetdbs", []):
+            accesiones.extend(base.get("links", []))
+    return accesiones
 
-    for linkset in datos_enlace.get("linksets", []):
-        for base_enlace in linkset.get("linksetdbs", []):
-            if base_enlace.get("linkname") != "gene_protein_refseq":
-                continue
 
-            for accesion in base_enlace.get("links", []):
-                proteinas[accesion] = {
-                    "accesion": accesion,
-                    "base_datos": "NCBI RefSeq Protein"
-                }
+def _proteinas_por_busqueda(raiz: ET.Element) -> list[str]:
+    """Último recurso: búsqueda por símbolo y organismo en la base protein."""
+    nodo_simbolo = raiz.find(".//Gene-ref_locus")
+    nodo_organismo = raiz.find(".//Org-ref_taxname")
 
-    return list(proteinas.values())
+    simbolo = nodo_simbolo.text.strip() if nodo_simbolo is not None and nodo_simbolo.text else ""
+    organismo = nodo_organismo.text.strip() if nodo_organismo is not None and nodo_organismo.text else ""
 
+    if not simbolo or not organismo:
+        return []
+
+    simbolo = simbolo.replace('"', "")
+    organismo = organismo.replace('"', "")
+
+    datos = _consultar_ncbi("esearch", {
+        "db": "protein",
+        "term": f'{simbolo}[GENE] AND "{organismo}"[ORGN] AND srcdb_refseq[PROP]',
+        "retmax": 100,
+        "idtype": "acc",
+    })
+
+    return datos.get("esearchresult", {}).get("idlist", [])
+
+
+def obtener_proteinas_refseq_vinculadas(
+    gene_id: str,
+    raiz: Optional[ET.Element] = None
+) -> list[dict]:
+    """
+    Proteínas RefSeq de un gen. Orden de intentos:
+    1) registro del gen (EFetch XML): ligado al GeneID exacto.
+    2) ELink gene -> protein.
+    3) Búsqueda por símbolo y organismo.
+    Si se pasa `raiz` (XML ya descargado) se evita repetir la consulta.
+    """
+    _validar_gene_id(gene_id)
+
+    if raiz is None:
+        raiz = _consultar_ncbi_xml("efetch", {"db": "gene", "id": gene_id})
+
+    accesiones = _proteinas_desde_xml(raiz)
+    if accesiones:
+        return _ordenar_proteinas(accesiones)
+
+    logger.warning("El registro del gen %s no lista proteínas; se prueba ELink.", gene_id)
+
+    try:
+        accesiones = _proteinas_por_elink(gene_id)
+    except RuntimeError:
+        accesiones = []
+    if accesiones:
+        return _ordenar_proteinas(accesiones)
+
+    logger.warning("ELink vacío para el gen %s; se busca por símbolo y organismo.", gene_id)
+
+    try:
+        accesiones = _proteinas_por_busqueda(raiz)
+    except RuntimeError:
+        accesiones = []
+
+    if not accesiones:
+        logger.warning("No se encontraron proteínas RefSeq para el gen %s.", gene_id)
+
+    return _ordenar_proteinas(accesiones)
 
 # ==========================================================
 # DETALLE GENÓMICO
@@ -384,8 +463,8 @@ def obtener_detalle_genomico(gene_id: str) -> dict:
         if anterior is None or (not anterior["nombre"] and elemento["nombre"]):
             coleccion[accession] = elemento
 
-    proteinas_refseq = obtener_proteinas_refseq_vinculadas(gene_id)
-
+    proteinas_refseq = obtener_proteinas_refseq_vinculadas(gene_id, raiz)
+    
     return {
         "gene_id": gene_id,
         "encontrado": True,
