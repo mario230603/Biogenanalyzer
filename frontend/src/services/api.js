@@ -152,6 +152,20 @@ export function obtenerSecuenciaMrna(accesion) {
   )
 }
 
+// Consultar la CDS de un transcrito RefSeq (coordenadas para el detector).
+// Si se indica `margen`, la secuencia se recorta a la CDS ± margen nucleótidos.
+export function obtenerCdsRefseq(accesion, margen) {
+  const consulta = Number.isInteger(margen) ? `?margen=${margen}` : ''
+
+  return solicitar(
+    `/ncbi/transcritos/${encodeURIComponent(accesion)}/cds${consulta}`,
+    {
+      method: 'GET',
+      headers: conToken(),
+    }
+  )
+}
+
 // ==========================================================
 // MACHINE LEARNING
 // ==========================================================

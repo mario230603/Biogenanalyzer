@@ -1,88 +1,146 @@
+import logging
 import os
+import re
 import time
 import xml.etree.ElementTree as ET
+from io import StringIO
 from threading import Lock
+from typing import Optional
 
 import requests
+from Bio import SeqIO
 from dotenv import load_dotenv
-import re
 
 # Cargar variables del archivo .env
 load_dotenv()
 
-# Configuración de NCBI
+logger = logging.getLogger(__name__)
+
+# ==========================================================
+# CONFIGURACIÓN
+# ==========================================================
 NCBI_BASE_URL = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/"
 
 NCBI_TOOL = os.getenv("NCBI_TOOL", "BioGenAnalyzer")
 NCBI_EMAIL = os.getenv("NCBI_EMAIL", "")
 NCBI_API_KEY = os.getenv("NCBI_API_KEY", "")
 
-# Control de velocidad: una solicitud cada 0.36 segundos como mínimo
-INTERVALO_NCBI = 0.36
+# Sin API key: 3 solicitudes/s. Con API key: 10 solicitudes/s.
+INTERVALO_NCBI = 0.11 if NCBI_API_KEY else 0.36
 
-_bloqueo_ncbI = Lock()
-_ultima_solicitud = 0.0
+TAMANO_LOTE_FASTA = 200
+MARGEN_MAXIMO_CDS = 1000
+
+# [0-9] y no \d: \d también acepta dígitos de otros alfabetos.
+REGEX_NUMERICO = re.compile(r"[0-9]+")
+REGEX_MRNA = re.compile(r"(NM|XM)_[0-9]+(\.[0-9]+)?")
+
+_bloqueo_ncbi = Lock()
+_proximo_turno = 0.0
 
 
-def _consultar_ncbi(servicio: str, parametros: dict) -> dict:
+# ==========================================================
+# CONTROL DE VELOCIDAD Y SOLICITUD BASE
+# ==========================================================
+def _esperar_turno() -> None:
     """
-    Realiza una petición a NCBI respetando el intervalo mínimo
-    entre solicitudes.
+    Reserva un turno respetando el intervalo mínimo entre solicitudes.
+    El bloqueo solo protege la reserva: la espera y la petición HTTP
+    se hacen fuera de él, así varios usuarios no se encolan.
     """
+    global _proximo_turno
 
-    global _ultima_solicitud
+    with _bloqueo_ncbi:
+        ahora = time.monotonic()
+        inicio = max(ahora, _proximo_turno)
+        _proximo_turno = inicio + INTERVALO_NCBI
 
+    espera = inicio - ahora
+    if espera > 0:
+        time.sleep(espera)
+
+
+def _solicitar_ncbi(
+    servicio: str,
+    parametros: dict,
+    retmode: str,
+    timeout: int = 30
+) -> requests.Response:
+    """Petición base a E-utilities con reintentos ante 429/5xx transitorios."""
     url = f"{NCBI_BASE_URL}{servicio}.fcgi"
 
-    parametros = {
-        **parametros,
-        "tool": NCBI_TOOL,
-        "email": NCBI_EMAIL,
-        "retmode": "json",
-    }
-
+    parametros = {**parametros, "tool": NCBI_TOOL, "retmode": retmode}
+    if NCBI_EMAIL:
+        parametros["email"] = NCBI_EMAIL
     if NCBI_API_KEY:
         parametros["api_key"] = NCBI_API_KEY
 
-    # El bloqueo evita que varias solicitudes de esta aplicación
-    # salgan simultáneamente y superen el límite previsto.
-    with _bloqueo_ncbI:
+    respuesta = None
 
-        tiempo_actual = time.monotonic()
-        tiempo_transcurrido = tiempo_actual - _ultima_solicitud
-
-        if tiempo_transcurrido < INTERVALO_NCBI:
-            time.sleep(INTERVALO_NCBI - tiempo_transcurrido)
-
-        _ultima_solicitud = time.monotonic()
+    for intento in range(3):
+        _esperar_turno()
 
         try:
-            respuesta = requests.get(
-                url,
-                params=parametros,
-                timeout=20
-            )
-
-            if respuesta.status_code == 429:
-                raise RuntimeError(
-                    "NCBI limitó temporalmente las solicitudes. "
-                    "Espera un momento antes de intentarlo nuevamente."
-                )
-
-            respuesta.raise_for_status()
-
-            return respuesta.json()
-
+            respuesta = requests.get(url, params=parametros, timeout=timeout)
         except requests.exceptions.Timeout:
             raise RuntimeError("NCBI tardó demasiado en responder.")
-
         except requests.exceptions.RequestException:
             raise RuntimeError("No fue posible conectar con NCBI.")
 
-        except ValueError:
-            raise RuntimeError("NCBI devolvió una respuesta no válida.")
+        if respuesta.status_code in (429, 502, 503, 504) and intento < 2:
+            time.sleep(1.5 * (intento + 1))
+            continue
+        break
+
+    if respuesta.status_code == 429:
+        raise RuntimeError(
+            "NCBI limitó temporalmente las solicitudes. "
+            "Espera un momento antes de intentarlo nuevamente."
+        )
+
+    try:
+        respuesta.raise_for_status()
+    except requests.exceptions.HTTPError:
+        raise RuntimeError(
+            f"NCBI respondió con un error (HTTP {respuesta.status_code})."
+        )
+
+    return respuesta
 
 
+def _consultar_ncbi(servicio: str, parametros: dict) -> dict:
+    """Consulta que devuelve JSON."""
+    respuesta = _solicitar_ncbi(servicio, parametros, "json", timeout=20)
+    try:
+        return respuesta.json()
+    except ValueError:
+        raise RuntimeError("NCBI devolvió una respuesta no válida.")
+
+
+def _consultar_ncbi_xml(servicio: str, parametros: dict) -> ET.Element:
+    """Consulta que devuelve XML."""
+    respuesta = _solicitar_ncbi(servicio, parametros, "xml")
+    try:
+        return ET.fromstring(respuesta.content)
+    except ET.ParseError:
+        raise RuntimeError(
+            "No fue posible interpretar el XML devuelto por NCBI."
+        )
+
+
+def _consultar_ncbi_texto(servicio: str, parametros: dict) -> str:
+    """Consulta que devuelve texto plano."""
+    return _solicitar_ncbi(servicio, parametros, "text").text
+
+
+def _validar_gene_id(gene_id: str) -> None:
+    if not isinstance(gene_id, str) or not REGEX_NUMERICO.fullmatch(gene_id):
+        raise ValueError("El GeneID debe ser numérico.")
+
+
+# ==========================================================
+# BÚSQUEDA DE GENES
+# ==========================================================
 def buscar_genes(
     termino: str,
     taxid: str = "9606",
@@ -90,38 +148,29 @@ def buscar_genes(
 ) -> list[dict]:
     """
     Busca genes por GeneID, símbolo o nombre.
-
     Homo sapiens (TaxID 9606) es el organismo predeterminado.
     """
-
-    termino = termino.strip()
+    # Las comillas romperían la consulta entre comillas de NCBI.
+    termino = termino.strip().replace('"', "")
 
     if not termino:
         raise ValueError("Debes escribir un ID o nombre de gen.")
 
-    if not taxid.isdigit():
+    if not REGEX_NUMERICO.fullmatch(taxid):
         raise ValueError("El TaxID del organismo no es válido.")
 
     if not 1 <= max_resultados <= 20:
         raise ValueError("El máximo de resultados debe estar entre 1 y 20.")
 
-    # Caso 1: el usuario introdujo un GeneID numérico.
-    if termino.isdigit():
+    if REGEX_NUMERICO.fullmatch(termino):
         gene_ids = [termino]
-
-    # Caso 2: el usuario introdujo un símbolo o nombre.
     else:
-        parametros_busqueda = {
+        datos_busqueda = _consultar_ncbi("esearch", {
             "db": "gene",
             "term": f'("{termino}"[All Fields]) AND {taxid}[Taxonomy ID]',
             "retmax": max_resultados,
             "sort": "relevance",
-        }
-
-        datos_busqueda = _consultar_ncbi(
-            "esearch",
-            parametros_busqueda
-        )
+        })
 
         resultados_busqueda = datos_busqueda.get("esearchresult", {})
 
@@ -133,23 +182,16 @@ def buscar_genes(
     if not gene_ids:
         return []
 
-    # Recuperar los resúmenes de todos los genes encontrados
-    parametros_resumen = {
+    datos_resumen = _consultar_ncbi("esummary", {
         "db": "gene",
         "id": ",".join(gene_ids),
         "version": "2.0",
-    }
-
-    datos_resumen = _consultar_ncbi(
-        "esummary",
-        parametros_resumen
-    )
+    })
 
     resultados = datos_resumen.get("result", {})
     genes = []
 
     for gene_id in gene_ids:
-
         info = resultados.get(gene_id)
 
         if not info or info.get("error"):
@@ -180,137 +222,51 @@ def buscar_genes(
     return genes
 
 
-def _consultar_ncbi_xml(servicio: str, parametros: dict) -> ET.Element:
+# ==========================================================
+# PROTEÍNAS REFSEQ VINCULADAS A UN GEN (solo ELink)
+# ==========================================================
+def obtener_proteinas_refseq_vinculadas(gene_id: str) -> list[dict]:
     """
-    Realiza una consulta XML a NCBI respetando el límite
-    de velocidad configurado para el servicio.
+    Devuelve las proteínas RefSeq vinculadas a un gen usando solo ELink
+    (una única llamada a NCBI).
     """
+    _validar_gene_id(gene_id)
 
-    global _ultima_solicitud
+    datos_enlace = _consultar_ncbi("elink", {
+        "id": gene_id,
+        "linkname": "gene_protein_refseq",
+        "cmd": "neighbor",
+        "idtype": "acc",
+    })
 
-    url = f"{NCBI_BASE_URL}{servicio}.fcgi"
+    proteinas = {}
 
-    parametros = {
-        **parametros,
-        "tool": NCBI_TOOL,
-        "email": NCBI_EMAIL,
-        "retmode": "xml",
-    }
+    for linkset in datos_enlace.get("linksets", []):
+        for base_enlace in linkset.get("linksetdbs", []):
+            if base_enlace.get("linkname") != "gene_protein_refseq":
+                continue
 
-    if NCBI_API_KEY:
-        parametros["api_key"] = NCBI_API_KEY
+            for accesion in base_enlace.get("links", []):
+                proteinas[accesion] = {
+                    "accesion": accesion,
+                    "base_datos": "NCBI RefSeq Protein"
+                }
 
-    with _bloqueo_ncbI:
-
-        tiempo_actual = time.monotonic()
-        tiempo_transcurrido = tiempo_actual - _ultima_solicitud
-
-        if tiempo_transcurrido < INTERVALO_NCBI:
-            time.sleep(INTERVALO_NCBI - tiempo_transcurrido)
-
-        _ultima_solicitud = time.monotonic()
-
-        try:
-            respuesta = requests.get(
-                url,
-                params=parametros,
-                timeout=30
-            )
-
-            if respuesta.status_code == 429:
-                raise RuntimeError(
-                    "NCBI limitó temporalmente las solicitudes. "
-                    "Espera antes de intentarlo nuevamente."
-                )
-
-            respuesta.raise_for_status()
-
-            return ET.fromstring(respuesta.content)
-
-        except requests.exceptions.Timeout:
-            raise RuntimeError("NCBI tardó demasiado en responder.")
-
-        except requests.exceptions.RequestException:
-            raise RuntimeError("No fue posible conectar con NCBI.")
-
-        except ET.ParseError:
-            raise RuntimeError(
-                "No fue posible interpretar el XML devuelto por NCBI."
-            )
+    return list(proteinas.values())
 
 
-def _consultar_ncbi_texto(servicio: str, parametros: dict) -> str:
-    """
-    Realiza una petición a NCBI y devuelve texto plano.
-    Respeta el intervalo mínimo entre solicitudes.
-    """
-
-    global _ultima_solicitud
-
-    url = f"{NCBI_BASE_URL}{servicio}.fcgi"
-
-    parametros = {
-        **parametros,
-        "tool": NCBI_TOOL,
-        "email": NCBI_EMAIL,
-        "retmode": "text",
-    }
-
-    if NCBI_API_KEY:
-        parametros["api_key"] = NCBI_API_KEY
-
-    with _bloqueo_ncbI:
-
-        tiempo_actual = time.monotonic()
-        tiempo_transcurrido = tiempo_actual - _ultima_solicitud
-
-        if tiempo_transcurrido < INTERVALO_NCBI:
-            time.sleep(INTERVALO_NCBI - tiempo_transcurrido)
-
-        _ultima_solicitud = time.monotonic()
-
-        try:
-            respuesta = requests.get(
-                url,
-                params=parametros,
-                timeout=30
-            )
-
-            if respuesta.status_code == 429:
-                raise RuntimeError(
-                    "NCBI limitó temporalmente las solicitudes."
-                )
-
-            respuesta.raise_for_status()
-
-            return respuesta.text
-
-        except requests.exceptions.Timeout:
-            raise RuntimeError("NCBI tardó demasiado en responder.")
-
-        except requests.exceptions.RequestException:
-            raise RuntimeError("No fue posible conectar con NCBI.")
-
-
+# ==========================================================
+# DETALLE GENÓMICO
+# ==========================================================
 def obtener_detalle_genomico(gene_id: str) -> dict:
     """
-    Recupera información ampliada de un gen mediante EFetch.
-
-    Incluye tipo de gen, estado del registro, sinónimos,
-    resumen, referencias genómicas, transcritos y proteínas.
+    Recupera información ampliada de un gen mediante EFetch,
+    ESummary y ELink: tipo de gen, estado, sinónimos, resumen,
+    coordenadas, transcritos y proteínas.
     """
+    _validar_gene_id(gene_id)
 
-    if not gene_id.isdigit():
-        raise ValueError("El GeneID debe ser numérico.")
-
-    # Consultar el registro completo del gen en formato XML
-    raiz = _consultar_ncbi_xml(
-        "efetch",
-        {
-            "db": "gene",
-            "id": gene_id,
-        }
-    )
+    raiz = _consultar_ncbi_xml("efetch", {"db": "gene", "id": gene_id})
 
     registro = raiz.find("Entrezgene")
 
@@ -319,52 +275,33 @@ def obtener_detalle_genomico(gene_id: str) -> dict:
             f"NCBI no devolvió un registro para el GeneID {gene_id}."
         )
 
-    # Función auxiliar para extraer texto de una etiqueta
     def obtener_texto(elemento, etiqueta):
         if elemento is None:
             return None
-
         nodo = elemento.find(etiqueta)
-
         if nodo is None or nodo.text is None:
             return None
-
         return nodo.text.strip()
 
-    # Información básica del gen
     gen = registro.find("Entrezgene_gene/Gene-ref")
 
     simbolo = obtener_texto(gen, "Gene-ref_locus")
     descripcion = obtener_texto(gen, "Gene-ref_desc")
     ubicacion = obtener_texto(gen, "Gene-ref_maploc")
 
-    # Sinónimos
     sinonimos = []
-
     if gen is not None:
-        for nodo in gen.findall(
-            "Gene-ref_syn/Gene-ref_syn_E"
-        ):
+        for nodo in gen.findall("Gene-ref_syn/Gene-ref_syn_E"):
             if nodo.text:
                 sinonimos.append(nodo.text.strip())
 
-    # Tipo de gen
     nodo_tipo = registro.find("Entrezgene_type")
+    tipo_gen = nodo_tipo.get("value") if nodo_tipo is not None else None
 
-    tipo_gen = None
-
-    if nodo_tipo is not None:
-        tipo_gen = nodo_tipo.get("value")
-
-    # Estado del registro
     nodo_estado = registro.find(
         "Entrezgene_track-info/Gene-track/Gene-track_status"
     )
-
-    estado = None
-
-    if nodo_estado is not None:
-        estado = nodo_estado.get("value")
+    estado = nodo_estado.get("value") if nodo_estado is not None else None
 
     estados = {
         "live": "vigente",
@@ -372,31 +309,21 @@ def obtener_detalle_genomico(gene_id: str) -> dict:
         "discontinued": "discontinuado",
     }
 
-    # Resumen funcional disponible en el registro
     resumen = obtener_texto(registro, "Entrezgene_summary")
 
-    # Consultar coordenadas cromosómicas mediante ESummary
-    datos_posicion = _consultar_ncbi(
-        "esummary",
-        {
-            "db": "gene",
-            "id": gene_id,
-            "version": "2.0",
-        }
-    )
+    # Coordenadas cromosómicas mediante ESummary
+    datos_posicion = _consultar_ncbi("esummary", {
+        "db": "gene",
+        "id": gene_id,
+        "version": "2.0",
+    })
 
-    informacion_gen = datos_posicion.get(
-        "result", {}
-    ).get(gene_id, {})
-
-    datos_genomicos = informacion_gen.get(
-        "genomicinfo", []
-    )
+    informacion_gen = datos_posicion.get("result", {}).get(gene_id, {})
+    datos_genomicos = informacion_gen.get("genomicinfo", [])
 
     coordenadas_genomicas = []
 
     for ubicacion_genomica in datos_genomicos:
-
         chrstart = ubicacion_genomica.get("chrstart")
         chrstop = ubicacion_genomica.get("chrstop")
 
@@ -412,141 +339,52 @@ def obtener_detalle_genomico(gene_id: str) -> dict:
         coordenadas_genomicas.append({
             "cromosoma": ubicacion_genomica.get("chrloc"),
             "accesion_referencia": ubicacion_genomica.get("chraccver"),
-
             # Coordenadas originales de NCBI (base cero)
             "inicio_ncbi": chrstart,
             "fin_ncbi": chrstop,
-
             # Coordenadas convertidas a base uno
             "inicio_1_based": min(chrstart, chrstop) + 1,
             "fin_1_based": max(chrstart, chrstop) + 1,
-
-            # Orientación del gen
-            "orientacion": (
-                "directa" if chrstart <= chrstop else "reversa"
-            ),
-
+            "orientacion": "directa" if chrstart <= chrstop else "reversa",
             "numero_exones": ubicacion_genomica.get("exoncount"),
         })
 
-    # Diccionarios para organizar las referencias y evitar duplicados.
-    # La accesión funciona como identificador único de cada secuencia.
+    # Una entrada por accesión (la accesión identifica la secuencia).
     referencias_genomicas_dict = {}
     transcritos_dict = {}
     proteinas_dict = {}
 
-    # Recorrer las anotaciones de secuencias del registro
     for comentario in registro.iter("Gene-commentary"):
-
-        accession = obtener_texto(
-            comentario,
-            "Gene-commentary_accession"
-        )
+        accession = obtener_texto(comentario, "Gene-commentary_accession")
 
         if not accession:
             continue
 
-        etiqueta = obtener_texto(
-            comentario,
-            "Gene-commentary_label"
-        )
-
-        tipo_comentario = comentario.find(
-            "Gene-commentary_type"
-        )
-
+        etiqueta = obtener_texto(comentario, "Gene-commentary_label")
+        tipo_comentario = comentario.find("Gene-commentary_type")
         tipo = (
             tipo_comentario.get("value")
             if tipo_comentario is not None
             else None
         )
 
-        elemento = {
-            "accesion": accession,
-            "nombre": etiqueta,
-            "tipo": tipo,
-        }
+        elemento = {"accesion": accession, "nombre": etiqueta, "tipo": tipo}
 
-        # Clasificar cada accesión
-        if accession.startswith(
-            ("NC_", "NG_", "NT_", "NW_", "NZ_")
-        ):
+        if accession.startswith(("NC_", "NG_", "NT_", "NW_", "NZ_")):
             coleccion = referencias_genomicas_dict
-
-        elif accession.startswith(
-            ("NM_", "NR_", "XM_", "XR_")
-        ):
+        elif accession.startswith(("NM_", "NR_", "XM_", "XR_")):
             coleccion = transcritos_dict
-
-        elif accession.startswith(
-            ("NP_", "XP_", "YP_", "WP_")
-        ):
+        elif accession.startswith(("NP_", "XP_", "YP_", "WP_")):
             coleccion = proteinas_dict
-
         else:
             continue
 
-        # Guardar solo una entrada por accesión.
-        # Si la nueva entrada tiene nombre y la anterior no,
-        # conservar la que tiene información más completa.
         anterior = coleccion.get(accession)
 
-        if (
-            anterior is None
-            or (
-                not anterior["nombre"]
-                and elemento["nombre"]
-            )
-        ):
+        if anterior is None or (not anterior["nombre"] and elemento["nombre"]):
             coleccion[accession] = elemento
 
-    # Convertir los diccionarios en listas para la respuesta JSON
-    referencias_genomicas = list(
-        referencias_genomicas_dict.values()
-    )
-
-    transcritos = list(
-        transcritos_dict.values()
-    )
-
-    proteinas = list(
-        proteinas_dict.values()
-    )
-
-    # Consultar proteínas RefSeq vinculadas directamente al gen
-    datos_enlace = _consultar_ncbi(
-        "elink",
-        {
-            "id": gene_id,
-            "linkname": "gene_protein_refseq",
-            "cmd": "neighbor",
-            "retmode": "json",
-            "idtype": "acc",
-        }
-    )
-
-    proteinas_refseq_dict = {}
-
-    linksets = datos_enlace.get("linksets", [])
-
-    for linkset in linksets:
-        bases_enlace = linkset.get("linksetdbs", [])
-
-        for base_enlace in bases_enlace:
-
-            if base_enlace.get("linkname") != "gene_protein_refseq":
-                continue
-
-            accesiones = base_enlace.get("links", [])
-
-            for accession in accesiones:
-
-                proteinas_refseq_dict[accession] = {
-                    "accesion": accession,
-                    "base_datos": "NCBI RefSeq Protein"
-                }
-
-    proteinas_refseq = list(proteinas_refseq_dict.values())
+    proteinas_refseq = obtener_proteinas_refseq_vinculadas(gene_id)
 
     return {
         "gene_id": gene_id,
@@ -559,164 +397,135 @@ def obtener_detalle_genomico(gene_id: str) -> dict:
         "resumen_funcional": resumen,
         "ubicacion_citogenetica": ubicacion,
         "coordenadas_genomicas": coordenadas_genomicas,
-        "referencias_genomicas": referencias_genomicas,
-        "transcritos": transcritos,
-        "proteinas": proteinas,
+        "referencias_genomicas": list(referencias_genomicas_dict.values()),
+        "transcritos": list(transcritos_dict.values()),
+        "proteinas": list(proteinas_dict.values()),
         "proteinas_refseq_vinculadas": proteinas_refseq,
         "fuente": "NCBI Gene - EFetch, ESummary y ELink",
     }
 
 
-def obtener_secuencias_proteinas(gene_id: str) -> dict:
-    """
-    Recupera las secuencias FASTA de las proteínas RefSeq
-    vinculadas a un gen.
-    """
+# ==========================================================
+# FASTA
+# ==========================================================
+def _parsear_fasta(texto: str) -> list[dict]:
+    """Interpreta texto FASTA (uno o varios registros)."""
+    registros = []
+    actual = None
 
-    if not gene_id.isdigit():
-        raise ValueError("El GeneID debe ser numérico.")
-
-    # Obtener las proteínas vinculadas al gen
-    detalle = obtener_detalle_genomico(gene_id)
-
-    proteinas = detalle.get("proteinas_refseq_vinculadas", [])
-
-    if not proteinas:
-        return {
-            "gene_id": gene_id,
-            "simbolo": detalle.get("simbolo"),
-            "total_proteinas": 0,
-            "secuencias": []
-        }
-
-    # Extraer las accesiones RefSeq
-    accesiones = [
-        proteina["accesion"]
-        for proteina in proteinas
-    ]
-
-    # Consultar todas las secuencias en una sola petición
-    fasta = _consultar_ncbi_texto(
-        "efetch",
-        {
-            "db": "protein",
-            "id": ",".join(accesiones),
-            "rettype": "fasta",
-        }
-    )
-
-    # Interpretar el formato FASTA
-    secuencias = []
-    registro_actual = None
-
-    for linea in fasta.splitlines():
-
+    for linea in texto.splitlines():
         linea = linea.strip()
 
         if not linea:
             continue
 
         if linea.startswith(">"):
+            if actual is not None:
+                registros.append(actual)
 
-            if registro_actual is not None:
-                registro_actual["secuencia"] = "".join(
-                    registro_actual["fragmentos"]
-                )
-                registro_actual["longitud"] = len(
-                    registro_actual["secuencia"]
-                )
-                del registro_actual["fragmentos"]
-
-                secuencias.append(registro_actual)
-
-            encabezado = linea[1:]
-            partes = encabezado.split(maxsplit=1)
-
-            registro_actual = {
-                "accesion": partes[0],
+            partes = linea[1:].split(maxsplit=1)
+            actual = {
+                "accesion": partes[0] if partes else "",
                 "descripcion": partes[1] if len(partes) > 1 else "",
+                "encabezado": linea[1:].strip(),
                 "fragmentos": []
             }
+        elif actual is not None:
+            actual["fragmentos"].append(linea)
 
-        elif registro_actual is not None:
-            registro_actual["fragmentos"].append(linea)
+    if actual is not None:
+        registros.append(actual)
 
-    # Guardar el último registro
-    if registro_actual is not None:
+    for registro in registros:
+        secuencia = "".join(registro.pop("fragmentos"))
+        registro["secuencia"] = secuencia
+        registro["longitud"] = len(secuencia)
 
-        registro_actual["secuencia"] = "".join(
-            registro_actual["fragmentos"]
-        )
+    return registros
 
-        registro_actual["longitud"] = len(
-            registro_actual["secuencia"]
-        )
 
-        del registro_actual["fragmentos"]
+def obtener_secuencias_proteinas(gene_id: str) -> dict:
+    """
+    Recupera las secuencias FASTA de las proteínas RefSeq
+    vinculadas a un gen (consultas por lotes).
+    """
+    _validar_gene_id(gene_id)
 
-        secuencias.append(registro_actual)
+    proteinas = obtener_proteinas_refseq_vinculadas(gene_id)
+
+    if not proteinas:
+        return {
+            "gene_id": gene_id,
+            "simbolo": None,
+            "total_proteinas": 0,
+            "secuencias": [],
+            "fuente": "NCBI Protein - EFetch FASTA"
+        }
+
+    accesiones = [p["accesion"] for p in proteinas]
+    secuencias = []
+
+    # Lotes para no superar el largo máximo de la URL.
+    for i in range(0, len(accesiones), TAMANO_LOTE_FASTA):
+        lote = accesiones[i:i + TAMANO_LOTE_FASTA]
+
+        fasta = _consultar_ncbi_texto("efetch", {
+            "db": "protein",
+            "id": ",".join(lote),
+            "rettype": "fasta",
+        })
+
+        for registro in _parsear_fasta(fasta):
+            registro.pop("encabezado", None)
+            secuencias.append(registro)
 
     return {
         "gene_id": gene_id,
-        "simbolo": detalle.get("simbolo"),
+        "simbolo": None,
         "total_proteinas": len(secuencias),
         "secuencias": secuencias,
         "fuente": "NCBI Protein - EFetch FASTA"
     }
 
+
 def obtener_secuencia_mrna(accesion: str) -> dict:
     """
-    Recupera la secuencia FASTA de un transcrito RefSeq
-    de tipo mRNA desde NCBI.
-
-    Acepta accesiones NM_ (RefSeq curado) y XM_
-    (RefSeq predicho).
+    Recupera la secuencia FASTA de un transcrito RefSeq de tipo mRNA.
+    Acepta accesiones NM_ (curado) y XM_ (predicho).
     """
-
     accesion = accesion.strip().upper()
 
-    # Validar que sea una accesión RefSeq de mRNA.
-    if not re.fullmatch(r"(NM|XM)_\d+(\.\d+)?", accesion):
+    if not REGEX_MRNA.fullmatch(accesion):
         raise ValueError(
             "La accesión debe corresponder a un transcrito "
             "RefSeq de tipo mRNA (NM_ o XM_)."
         )
 
-    # Consultar la secuencia en NCBI Nucleotide.
-    fasta = _consultar_ncbi_texto(
-        "efetch",
-        {
-            "db": "nuccore",
-            "id": accesion,
-            "rettype": "fasta",
-        }
-    )
+    fasta = _consultar_ncbi_texto("efetch", {
+        "db": "nuccore",
+        "id": accesion,
+        "rettype": "fasta",
+    })
 
     if not fasta.strip():
         raise ValueError(
             "NCBI no devolvió una secuencia para esta accesión."
         )
 
-    # Interpretar el registro FASTA.
-    lineas = fasta.strip().splitlines()
+    registros = _parsear_fasta(fasta)
 
-    if not lineas or not lineas[0].startswith(">"):
+    if not registros:
         raise RuntimeError(
             "NCBI no devolvió la secuencia en formato FASTA válido."
         )
 
-    encabezado = lineas[0][1:].strip()
-
-    secuencia = "".join(
-        linea.strip()
-        for linea in lineas[1:]
-        if linea.strip()
-    ).upper()
+    registro = registros[0]
+    secuencia = registro["secuencia"].upper()
 
     if not secuencia:
-        raise ValueError(
-            "El registro de NCBI no contiene una secuencia."
-        )
+        raise ValueError("El registro de NCBI no contiene una secuencia.")
+
+    encabezado = registro["encabezado"]
 
     return {
         "accesion_solicitada": accesion,
@@ -726,4 +535,107 @@ def obtener_secuencia_mrna(accesion: str) -> dict:
         "longitud": len(secuencia),
         "tipo_secuencia": "mRNA",
         "fuente": "NCBI RefSeq - Nucleotide EFetch",
+    }
+
+
+# ==========================================================
+# CDS DE UN TRANSCRITO REFSEQ (para el detector de variantes)
+# ==========================================================
+def obtener_cds_refseq(accesion: str, margen: Optional[int] = None) -> dict:
+    """
+    Devuelve la secuencia de un mRNA RefSeq y las coordenadas de su CDS
+    en el formato que usa el detector de variantes en modo manual:
+    inicio_cds y fin_cds 1-based e inclusivos, y marco_lectura (codon_start).
+
+    Si se indica `margen`, la secuencia se recorta a la CDS más ese número
+    de nucleótidos a cada lado y las coordenadas se ajustan al recorte.
+    """
+    accesion = accesion.strip().upper()
+
+    if not REGEX_MRNA.fullmatch(accesion):
+        raise ValueError(
+            "La accesión debe corresponder a un transcrito "
+            "RefSeq de tipo mRNA (NM_ o XM_)."
+        )
+
+    if margen is not None and not 0 <= margen <= MARGEN_MAXIMO_CDS:
+        raise ValueError(
+            f"El margen debe estar entre 0 y {MARGEN_MAXIMO_CDS} nucleótidos."
+        )
+
+    texto = _consultar_ncbi_texto("efetch", {
+        "db": "nuccore",
+        "id": accesion,
+        "rettype": "gb",
+    })
+
+    if not texto.strip():
+        raise ValueError("NCBI no devolvió un registro para esta accesión.")
+
+    try:
+        registro = SeqIO.read(StringIO(texto), "genbank")
+    except Exception:
+        logger.exception("No se pudo interpretar el GenBank de %s", accesion)
+        raise RuntimeError(
+            "No fue posible interpretar el registro GenBank devuelto por NCBI."
+        )
+
+    cds = [f for f in registro.features if f.type == "CDS"]
+
+    if not cds:
+        raise ValueError(
+            "Este transcrito no tiene una CDS anotada "
+            "(puede ser un ARN no codificante)."
+        )
+
+    caracteristica = cds[0]
+
+    inicio = int(caracteristica.location.start) + 1   # 1-based
+    fin = int(caracteristica.location.end)            # inclusivo
+
+    try:
+        marco = int(caracteristica.qualifiers.get("codon_start", ["1"])[0])
+    except (ValueError, TypeError):
+        marco = 1
+    if marco not in (1, 2, 3):
+        marco = 1
+
+    secuencia = str(registro.seq).upper()
+    longitud_original = len(secuencia)
+
+    desplazamiento = 0
+    recortada = False
+    encabezado = f"{registro.id} {registro.description}".strip()
+
+    if margen is not None:
+        corte_inicio = max(0, inicio - 1 - margen)
+        corte_fin = min(longitud_original, fin + margen)
+
+        secuencia = secuencia[corte_inicio:corte_fin]
+        desplazamiento = corte_inicio
+        inicio -= corte_inicio
+        fin -= corte_inicio
+        recortada = True
+        encabezado += f" [región {corte_inicio + 1}..{corte_fin}]"
+
+    producto = caracteristica.qualifiers.get("product", [None])[0]
+    proteina = caracteristica.qualifiers.get("protein_id", [None])[0]
+
+    return {
+        "accesion": registro.id,
+        "accesion_solicitada": accesion,
+        "encabezado": encabezado,
+        "secuencia": secuencia,
+        "fasta": f">{encabezado}\n{secuencia}",
+        "longitud": len(secuencia),
+        "longitud_original": longitud_original,
+        "inicio_cds": inicio,
+        "fin_cds": fin,
+        "marco_lectura": marco,
+        "cds_compuesta": len(caracteristica.location.parts) > 1,
+        "proteina_accesion": proteina,
+        "producto": producto,
+        "recortada": recortada,
+        "desplazamiento": desplazamiento,
+        "fuente": "NCBI RefSeq - GenBank",
     }

@@ -1,5 +1,18 @@
-import { useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { predecirDiabetes } from '../services/api'
+
+// ============================================================
+// 0. CONSTANTES
+// ============================================================
+
+// Umbrales de respaldo: deben coincidir con umbrales_seleccionados.json /
+// el backend. En el resultado se usa siempre el "umbral_utilizado" que
+// devuelve el servidor; estas constantes solo sirven para los textos del
+// formulario y como valor de reserva.
+const UMBRAL_PRINCIPAL = 0.71
+const UMBRAL_PREVENTIVO = 0.65
+
+const pct = (x) => `${Math.round(x * 100)}%`
 
 // ============================================================
 // 1. CONFIGURACIÓN DE VARIABLES DEL MODELO
@@ -199,6 +212,13 @@ const nombresVariables = secciones.flatMap((seccion) =>
   seccion.campos.map((campo) => campo.nombre)
 )
 
+// Nombre técnico -> pregunta que ve la persona (para mensajes de error).
+const etiquetasVariables = Object.fromEntries(
+  secciones.flatMap((seccion) =>
+    seccion.campos.map((campo) => [campo.nombre, campo.etiqueta])
+  )
+)
+
 const valoresIniciales = Object.fromEntries(
   nombresVariables.map((nombre) => [nombre, ''])
 )
@@ -225,6 +245,40 @@ const perfilEjemplo = {
   GenHlth: '3',
   MentHlth: '2',
   PhysHlth: '5',
+}
+
+const rangos = {
+  Sex: [0, 1],
+  Age: [1, 13],
+  Education: [1, 6],
+  Income: [1, 8],
+  BMI: [12, 98],
+  GenHlth: [1, 5],
+  MentHlth: [0, 30],
+  PhysHlth: [0, 30],
+}
+
+const variablesBinarias = [
+  'HighBP',
+  'HighChol',
+  'CholCheck',
+  'Smoker',
+  'Stroke',
+  'HeartDiseaseorAttack',
+  'PhysActivity',
+  'Fruits',
+  'Veggies',
+  'HvyAlcoholConsump',
+  'AnyHealthcare',
+  'NoDocbcCost',
+  'DiffWalk',
+]
+
+// Error de validación asociado a un campo concreto.
+function errorDeCampo(mensaje, campo) {
+  const error = new Error(mensaje)
+  error.campo = campo
+  return error
 }
 
 // ============================================================
@@ -288,9 +342,7 @@ function CampoFormulario({ campo, valor, onChange, children }) {
       )}
 
       {campo.ayuda && (
-        <small className="text-muted d-block mt-1">
-          {campo.ayuda}
-        </small>
+        <small className="text-muted d-block mt-1">{campo.ayuda}</small>
       )}
 
       {children}
@@ -313,10 +365,21 @@ export default function Riesgo() {
   const [mostrarCalcImc, setMostrarCalcImc] = useState(false)
   const [pesoKg, setPesoKg] = useState('')
   const [estaturaCm, setEstaturaCm] = useState('')
+  const [avisoImc, setAvisoImc] = useState('')
 
   const resultadoRef = useRef(null)
 
   const camposCompletos = nombresVariables.filter((k) => datos[k] !== '').length
+  const porcentajeCompletado = Math.round(
+    (camposCompletos / nombresVariables.length) * 100
+  )
+
+  // Desplaza la vista al resultado cuando está disponible.
+  useEffect(() => {
+    if (resultado && resultadoRef.current) {
+      resultadoRef.current.scrollIntoView({ behavior: 'smooth', block: 'start' })
+    }
+  }, [resultado])
 
   function actualizarCampo(nombre, valor) {
     setDatos((actuales) => ({
@@ -333,14 +396,27 @@ export default function Riesgo() {
 
     if (p >= 25 && p <= 350 && hCm >= 100 && hCm <= 250) {
       const hMetros = hCm / 100
-      const imcEntero = Math.round(p / (hMetros * hMetros))
+      const imcExacto = p / (hMetros * hMetros)
+      const imcEntero = Math.round(imcExacto)
       const imcAcotado = Math.min(98, Math.max(12, imcEntero))
+
       actualizarCampo('BMI', String(imcAcotado))
+
+      setAvisoImc(
+        imcAcotado !== imcEntero
+          ? `IMC calculado: ${imcExacto.toFixed(1)}. Se ajustó a ${imcAcotado}, que es el rango admitido por el modelo (12–98).`
+          : `IMC calculado: ${imcExacto.toFixed(1)} (se usa ${imcAcotado}).`
+      )
+    } else {
+      setAvisoImc('')
     }
   }
 
   function cargarEjemplo() {
     setDatos({ ...perfilEjemplo })
+    setPesoKg('')
+    setEstaturaCm('')
+    setAvisoImc('')
     setResultado(null)
     setError('')
   }
@@ -352,56 +428,40 @@ export default function Riesgo() {
       const valor = datos[campo]
 
       if (valor === '' || valor === undefined || valor === null) {
-        throw new Error(`Debe completar el campo: ${campo}.`)
+        throw errorDeCampo(
+          `Falta responder: «${etiquetasVariables[campo]}»`,
+          campo
+        )
       }
 
       const numero = Number(valor)
 
-      if (!Number.isFinite(numero) || !Number.isInteger(numero)) {
-        throw new Error(`El campo ${campo} debe contener un número entero válido.`)
+      if (!Number.isInteger(numero)) {
+        throw errorDeCampo(
+          `La respuesta a «${etiquetasVariables[campo]}» debe ser un número entero.`,
+          campo
+        )
       }
 
       datosNumericos[campo] = numero
     }
 
-    const rangos = {
-      Sex: [0, 1],
-      Age: [1, 13],
-      Education: [1, 6],
-      Income: [1, 8],
-      BMI: [12, 98],
-      GenHlth: [1, 5],
-      MentHlth: [0, 30],
-      PhysHlth: [0, 30],
-    }
-
-    const variablesBinarias = [
-      'HighBP',
-      'HighChol',
-      'CholCheck',
-      'Smoker',
-      'Stroke',
-      'HeartDiseaseorAttack',
-      'PhysActivity',
-      'Fruits',
-      'Veggies',
-      'HvyAlcoholConsump',
-      'AnyHealthcare',
-      'NoDocbcCost',
-      'DiffWalk',
-    ]
-
     for (const [nombre, [min, max]] of Object.entries(rangos)) {
       const valor = datosNumericos[nombre]
       if (valor < min || valor > max) {
-        throw new Error(`El campo ${nombre} debe estar entre ${min} y ${max}.`)
+        throw errorDeCampo(
+          `«${etiquetasVariables[nombre]}» debe estar entre ${min} y ${max}.`,
+          nombre
+        )
       }
     }
 
     for (const nombre of variablesBinarias) {
-      const valor = datosNumericos[nombre]
-      if (![0, 1].includes(valor)) {
-        throw new Error(`El campo ${nombre} solo admite 0 o 1.`)
+      if (![0, 1].includes(datosNumericos[nombre])) {
+        throw errorDeCampo(
+          `«${etiquetasVariables[nombre]}» solo admite Sí o No.`,
+          nombre
+        )
       }
     }
 
@@ -427,13 +487,17 @@ export default function Riesgo() {
         throw new Error('El servidor devolvió una respuesta inesperada.')
       }
 
-      setResultado(respuesta.resultado)
-
-      setTimeout(() => {
-        resultadoRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })
-      }, 100)
+      // Se guarda el modo con el que se calculó, para que los textos del
+      // resultado no dependan de lo que el formulario muestre después.
+      setResultado({ ...respuesta.resultado, modo: tipoUmbral })
     } catch (err) {
       setError(err.message || 'No fue posible realizar la predicción.')
+
+      if (err.campo) {
+        const elemento = document.getElementById(err.campo)
+        elemento?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+        elemento?.focus()
+      }
     } finally {
       setCargando(false)
     }
@@ -443,10 +507,25 @@ export default function Riesgo() {
     setDatos({ ...valoresIniciales })
     setPesoKg('')
     setEstaturaCm('')
+    setAvisoImc('')
     setResultado(null)
     setError('')
     setTipoUmbral('principal')
   }
+
+  // ------------------------------------------------------------
+  // VALORES DERIVADOS DEL RESULTADO
+  // ------------------------------------------------------------
+
+  const modo = resultado?.modo ?? tipoUmbral
+  const nombreModo = modo === 'principal' ? 'Modo estándar' : 'Modo preventivo'
+
+  const umbralUsado =
+    resultado && Number.isFinite(Number(resultado.umbral_utilizado))
+      ? Number(resultado.umbral_utilizado)
+      : modo === 'principal'
+        ? UMBRAL_PRINCIPAL
+        : UMBRAL_PREVENTIVO
 
   const porcentajeNegativo = resultado
     ? Math.min(100, Math.max(0, resultado.probabilidad_modelo_clase_0 * 100))
@@ -454,15 +533,14 @@ export default function Riesgo() {
   const porcentajePositivo = resultado
     ? Math.min(100, Math.max(0, resultado.probabilidad_modelo_clase_1 * 100))
     : 0
-  const porcentajeUmbral = resultado
-    ? Math.min(100, Math.max(0, resultado.umbral_utilizado * 100))
-    : 71
+  const porcentajeUmbral = Math.min(100, Math.max(0, umbralUsado * 100))
 
-  // Detecta si cayó en la zona intermedia (entre 65% y 71%) con el modo estricto
+  // Cayó entre el umbral preventivo y el estándar usando el modo estándar.
   const enZonaObservacion =
-    resultado &&
+    Boolean(resultado) &&
+    resultado.modo === 'principal' &&
     resultado.clase_predicha === 0 &&
-    resultado.probabilidad_modelo_clase_1 >= 0.65
+    resultado.probabilidad_modelo_clase_1 >= UMBRAL_PREVENTIVO
 
   return (
     <div>
@@ -486,16 +564,40 @@ export default function Riesgo() {
         </div>
       </div>
 
+      <div
+        className="progress mb-3"
+        style={{ height: 6 }}
+        role="progressbar"
+        aria-label="Avance del cuestionario"
+        aria-valuenow={porcentajeCompletado}
+        aria-valuemin="0"
+        aria-valuemax="100"
+      >
+        <div
+          className="progress-bar bg-primary"
+          style={{ width: `${porcentajeCompletado}%` }}
+        />
+      </div>
+
       <p className="text-secondary mb-4">
-        Complete el cuestionario sobre salud y hábitos para estimar la similitud de su perfil con patrones poblacionales mediante un modelo de Machine Learning.
+        Complete el cuestionario sobre salud y hábitos para estimar la
+        similitud de su perfil con patrones poblacionales mediante un modelo de
+        Machine Learning.
       </p>
 
       <div className="alert alert-info">
-        <strong>Aviso importante:</strong> esta herramienta realiza una estimación orientativa basada en patrones estadísticos. <strong>No constituye un diagnóstico médico</strong> ni reemplaza exámenes de laboratorio ni la consulta con un profesional de la salud.
+        <strong>Aviso importante:</strong> esta herramienta realiza una
+        estimación orientativa basada en patrones estadísticos.{' '}
+        <strong>No constituye un diagnóstico médico</strong> ni reemplaza
+        exámenes de laboratorio ni la consulta con un profesional de la salud.
       </div>
 
       <div className="alert alert-warning">
-        <strong>Nota sobre las preguntas:</strong> las categorías de edad, educación e ingresos provienen de la encuesta poblacional CDC BRFSS (Estados Unidos). Los rangos económicos están en dólares estadounidenses como referencia del estudio original y no equivalen directamente a escalas salariales en Colombia.
+        <strong>Nota sobre las preguntas:</strong> las categorías de edad,
+        educación e ingresos provienen de la encuesta poblacional CDC BRFSS
+        (Estados Unidos). Los rangos económicos están en dólares
+        estadounidenses como referencia del estudio original y no equivalen
+        directamente a escalas salariales en Colombia.
       </div>
 
       <form onSubmit={manejarPrediccion}>
@@ -508,9 +610,7 @@ export default function Riesgo() {
               {seccion.titulo}
             </h5>
 
-            <p className="text-muted small mb-4">
-              {seccion.descripcion}
-            </p>
+            <p className="text-muted small mb-4">{seccion.descripcion}</p>
 
             <div className="row">
               {seccion.campos.map((campo) => (
@@ -533,35 +633,45 @@ export default function Riesgo() {
                       </button>
 
                       {mostrarCalcImc && (
-                        <div className="row g-2 mt-1 p-2 bg-light rounded border">
-                          <div className="col-6">
-                            <input
-                              type="number"
-                              className="form-control form-control-sm"
-                              placeholder="Peso (kg)"
-                              min="25"
-                              max="350"
-                              value={pesoKg}
-                              onChange={(e) => {
-                                setPesoKg(e.target.value)
-                                calcularImcDesdeMedidas(e.target.value, estaturaCm)
-                              }}
-                            />
+                        <div className="mt-1 p-2 bg-light rounded border">
+                          <div className="row g-2">
+                            <div className="col-6">
+                              <input
+                                type="number"
+                                className="form-control form-control-sm"
+                                placeholder="Peso (kg)"
+                                aria-label="Peso en kilogramos"
+                                min="25"
+                                max="350"
+                                value={pesoKg}
+                                onChange={(e) => {
+                                  setPesoKg(e.target.value)
+                                  calcularImcDesdeMedidas(e.target.value, estaturaCm)
+                                }}
+                              />
+                            </div>
+                            <div className="col-6">
+                              <input
+                                type="number"
+                                className="form-control form-control-sm"
+                                placeholder="Estatura (cm)"
+                                aria-label="Estatura en centímetros"
+                                min="100"
+                                max="250"
+                                value={estaturaCm}
+                                onChange={(e) => {
+                                  setEstaturaCm(e.target.value)
+                                  calcularImcDesdeMedidas(pesoKg, e.target.value)
+                                }}
+                              />
+                            </div>
                           </div>
-                          <div className="col-6">
-                            <input
-                              type="number"
-                              className="form-control form-control-sm"
-                              placeholder="Estatura (cm)"
-                              min="100"
-                              max="250"
-                              value={estaturaCm}
-                              onChange={(e) => {
-                                setEstaturaCm(e.target.value)
-                                calcularImcDesdeMedidas(pesoKg, e.target.value)
-                              }}
-                            />
-                          </div>
+
+                          {avisoImc && (
+                            <small className="text-secondary d-block mt-2">
+                              {avisoImc}
+                            </small>
+                          )}
                         </div>
                       )}
                     </div>
@@ -592,15 +702,20 @@ export default function Riesgo() {
             }}
           >
             <option value="principal">
-              Modo estándar — Más estricto y equilibrado (exige al menos 71% de coincidencia)
+              Modo estándar — Más estricto y equilibrado (exige al menos{' '}
+              {pct(UMBRAL_PRINCIPAL)} de coincidencia)
             </option>
             <option value="alternativo">
-              Modo preventivo — Más sensible para detección temprana (alerta desde 65% de coincidencia)
+              Modo preventivo — Más sensible para detección temprana (alerta
+              desde {pct(UMBRAL_PREVENTIVO)} de coincidencia)
             </option>
           </select>
 
           <small className="text-muted d-block mt-2">
-            El <strong>modo estándar</strong> evita alertas innecesarias exigiendo mayor certeza. El <strong>modo preventivo</strong> es más sensible para detectar posibles señales tempranas, aunque puede generar más avisos preventivos.
+            El <strong>modo estándar</strong> evita alertas innecesarias
+            exigiendo mayor certeza. El <strong>modo preventivo</strong> es más
+            sensible para detectar posibles señales tempranas, aunque puede
+            generar más avisos preventivos.
           </small>
         </div>
 
@@ -658,8 +773,8 @@ export default function Riesgo() {
               resultado.clase_predicha === 1
                 ? 'alert-warning'
                 : enZonaObservacion
-                ? 'alert-info'
-                : 'alert-success'
+                  ? 'alert-info'
+                  : 'alert-success'
             }`}
           >
             <h5 className="fw-bold mb-2">
@@ -676,33 +791,42 @@ export default function Riesgo() {
 
             {enZonaObservacion && (
               <p className="mt-2 mb-0 small fw-semibold">
-                Nota preventiva: su resultado ({porcentajePositivo.toFixed(1)}%) está muy cerca del límite estándar (71%). Si desea una evaluación más sensible, puede cambiar arriba al «Modo preventivo (65%)» o consultar con su médico.
+                Nota preventiva: su resultado ({porcentajePositivo.toFixed(1)}%)
+                está cerca del límite estándar ({pct(UMBRAL_PRINCIPAL)}). Si
+                desea una evaluación más sensible, puede cambiar arriba al
+                «Modo preventivo ({pct(UMBRAL_PREVENTIVO)})» o consultar con su
+                médico.
               </p>
             )}
           </div>
 
           {/* BARRA VISUAL DE PROXIMIDAD AL LÍMITE */}
           <div className="border rounded p-3 mb-4 bg-light">
-            <div className="d-flex justify-content-between small fw-semibold mb-1">
+            <div className="d-flex flex-wrap justify-content-between gap-2 small fw-semibold mb-1">
               <span>
-                Índice estimado por el modelo: <strong>{porcentajePositivo.toFixed(1)}%</strong>
+                Índice estimado por el modelo:{' '}
+                <strong>{porcentajePositivo.toFixed(1)}%</strong>
               </span>
               <span className="text-danger">
-                Límite de alerta ({tipoUmbral === 'principal' ? 'Modo estándar' : 'Modo preventivo'}): <strong>{porcentajeUmbral.toFixed(0)}%</strong>
+                Límite de alerta ({nombreModo}):{' '}
+                <strong>{porcentajeUmbral.toFixed(0)}%</strong>
               </span>
             </div>
 
             <div className="position-relative" style={{ height: '24px' }}>
-              <div className="progress h-100">
+              <div
+                className="progress h-100"
+                role="progressbar"
+                aria-label="Índice estimado por el modelo"
+                aria-valuenow={Math.round(porcentajePositivo)}
+                aria-valuemin="0"
+                aria-valuemax="100"
+              >
                 <div
                   className={`progress-bar ${
                     resultado.clase_predicha === 1 ? 'bg-warning' : 'bg-primary'
                   }`}
-                  role="progressbar"
                   style={{ width: `${porcentajePositivo}%` }}
-                  aria-valuenow={porcentajePositivo}
-                  aria-valuemin="0"
-                  aria-valuemax="100"
                 />
               </div>
 
@@ -720,16 +844,18 @@ export default function Riesgo() {
             </div>
 
             <small className="text-muted d-block mt-2">
-              La línea roja marca el límite necesario para activar una alerta preventiva. Si la barra azul no cruza esa línea, el resultado se mantiene negativo.
+              La línea roja marca el límite necesario para activar una alerta
+              preventiva. Si la barra azul no cruza esa línea, el resultado se
+              mantiene negativo.
             </small>
           </div>
 
-          {/* TARJETAS EN LENGUAJE HUMANO (SIN "CLASE 0" NI "CLASE 1") */}
+          {/* TARJETAS DE PROBABILIDAD */}
           <div className="row text-center mb-3">
             <div className="col-md-6 mb-3">
               <div className="border rounded p-3 h-100">
                 <h6 className="text-muted mb-2">
-                  Probabilidad estimada de clase sin diabetes reportada
+                  Similitud con perfiles sin diabetes reportada
                 </h6>
                 <h3 className="fw-bold text-success mb-1">
                   {porcentajeNegativo.toFixed(1)}%
@@ -743,9 +869,13 @@ export default function Riesgo() {
             <div className="col-md-6 mb-3">
               <div className="border rounded p-3 h-100">
                 <h6 className="text-muted mb-2">
-                   Probabilidad estimada de clase con prediabetes o diabetes reportada
+                  Similitud con perfiles con prediabetes o diabetes reportada
                 </h6>
-                <h3 className={`fw-bold mb-1 ${resultado.clase_predicha === 1 ? 'text-warning' : 'text-primary'}`}>
+                <h3
+                  className={`fw-bold mb-1 ${
+                    resultado.clase_predicha === 1 ? 'text-warning' : 'text-primary'
+                  }`}
+                >
                   {porcentajePositivo.toFixed(1)}%
                 </h3>
                 <small className="text-muted">
@@ -764,22 +894,30 @@ export default function Riesgo() {
 
             <div className="row small text-muted mb-2">
               <div className="col-md-4">
-                <strong>Sistema:</strong> {resultado.modelo} (v{resultado.version_modelo})
+                <strong>Sistema:</strong> {resultado.modelo} (v
+                {resultado.version_modelo})
               </div>
               <div className="col-md-4">
-                <strong>Algoritmo:</strong> HistGradientBoostingClassifier (Scikit-learn)
+                <strong>Algoritmo:</strong> HistGradientBoostingClassifier
+                (Scikit-learn)
               </div>
               <div className="col-md-4">
                 <strong>Base de datos:</strong> 253.680 registros (CDC BRFSS)
               </div>
               <div className="col-md-4 mt-1">
-                <strong>Modo aplicado:</strong> {tipoUmbral === 'principal' ? 'Estándar' : 'Preventivo'} (umbral {resultado.umbral_utilizado})
+                <strong>Modo aplicado:</strong>{' '}
+                {modo === 'principal' ? 'Estándar' : 'Preventivo'} (umbral{' '}
+                {umbralUsado})
               </div>
+              {resultado.criterio_umbral && (
+                <div className="col-md-4 mt-1">
+                  <strong>Criterio de selección del umbral:</strong>{' '}
+                  {resultado.criterio_umbral}
+                </div>
+              )}
               <div className="col-md-4 mt-1">
-                <strong>Criterio de selección del umbral:</strong> {resultado.criterio_umbral}
-              </div>
-              <div className="col-md-4 mt-1">
-                <strong>Variables analizadas:</strong> 21 indicadores de salud y hábitos
+                <strong>Variables analizadas:</strong>{' '}
+                {nombresVariables.length} indicadores de salud y hábitos
               </div>
             </div>
 

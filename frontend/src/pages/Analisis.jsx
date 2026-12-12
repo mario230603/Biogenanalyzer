@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
+import { useLocation, useNavigate } from 'react-router-dom'
 import {
   Container,
   Card,
@@ -1067,6 +1068,9 @@ function DetalleCambio({ fila, catalogo }) {
 // ==========================================================
 
 export default function Analisis() {
+  const location = useLocation()
+  const navigate = useNavigate()
+
   const [secuenciaReferencia, setSecuenciaReferencia] = useState('')
   const [secuenciaMuestra, setSecuenciaMuestra] = useState('')
 
@@ -1081,6 +1085,9 @@ export default function Analisis() {
   const [error, setError] = useState('')
   const [seleccion, setSeleccion] = useState(null)
 
+  // Datos de la referencia recibida desde el Explorador genómico.
+  const [origenReferencia, setOrigenReferencia] = useState(null)
+
   const resultadosRef = useRef(null)
 
   const longitudReferencia = contarNucleotidos(secuenciaReferencia)
@@ -1088,6 +1095,39 @@ export default function Analisis() {
 
   const excedeLimite =
     longitudReferencia > LONGITUD_MAXIMA || longitudMuestra > LONGITUD_MAXIMA
+
+  // --------------------------------------------------------
+  // REFERENCIA RECIBIDA DESDE EL EXPLORADOR (NCBI)
+  // --------------------------------------------------------
+
+  useEffect(() => {
+    const estado = location.state
+
+    if (!estado?.referencia) return
+
+    setSecuenciaReferencia(estado.referencia)
+    setResultado(null)
+    setError('')
+    setSeleccion(null)
+
+    if (estado.cds) {
+      setTipoAnalisis('avanzado')
+      setMetodoCds('manual')
+      setInicioCds(String(estado.cds.inicio))
+      setFinCds(String(estado.cds.fin))
+      setMarcoLectura(String(estado.cds.marco))
+    }
+
+    setOrigenReferencia({
+      nombre: estado.origen,
+      recortada: Boolean(estado.recortada),
+      cdsCompuesta: Boolean(estado.cdsCompuesta),
+      conCds: Boolean(estado.cds),
+    })
+
+    // Limpia el estado de navegación para no reaplicarlo al recargar.
+    navigate(location.pathname, { replace: true, state: null })
+  }, [location.state]) // eslint-disable-line react-hooks/exhaustive-deps
 
   // --------------------------------------------------------
   // EJECUTAR ANÁLISIS
@@ -1179,6 +1219,7 @@ export default function Analisis() {
     setResultado(null)
     setError('')
     setSeleccion(null)
+    setOrigenReferencia(null)
     setInicioCds('1')
     setFinCds('')
     setMarcoLectura('1')
@@ -1337,6 +1378,35 @@ export default function Analisis() {
           </div>
         </div>
       </Alert>
+
+      {/* REFERENCIA RECIBIDA DESDE EL EXPLORADOR */}
+
+      {origenReferencia && (
+        <Alert
+          variant="success"
+          className="shadow-sm small"
+          dismissible
+          onClose={() => setOrigenReferencia(null)}
+        >
+          <strong>Referencia cargada desde {origenReferencia.nombre}</strong>{' '}
+          (Explorador genómico).{' '}
+          {origenReferencia.conCds &&
+            'La CDS se configuró automáticamente en modo manual con las coordenadas de la anotación RefSeq. '}
+          Pega ahora tu secuencia experimental.
+          {origenReferencia.recortada && (
+            <div className="mt-1">
+              La referencia está recortada a la CDS con margen: tu secuencia
+              experimental debe cubrir la misma región.
+            </div>
+          )}
+          {origenReferencia.cdsCompuesta && (
+            <div className="mt-1 text-danger">
+              Esta CDS está dividida en varios tramos y el modo manual no la
+              representa bien. Revisa los resultados con cuidado.
+            </div>
+          )}
+        </Alert>
+      )}
 
       {/* FORMULARIO */}
 
