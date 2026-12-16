@@ -1,15 +1,35 @@
-# Entornos virtuales y credenciales (Backend)
+
+# ==========================================
+# Entornos virtuales y archivos de entorno
+# ==========================================
 .venv/
+**/.venv/
 .env
 **/.env
 .env.*
 **/.env.*
 
+# Permitir plantillas de configuración
+!.env.example
+!**/.env.example
+
+# ==========================================
 # Archivos temporales de Python
+# ==========================================
 __pycache__/
+**/__pycache__/
 *.py[cod]
 *$py.class
 
-# Archivos del sistema operativo o editor
+# ==========================================
+# Archivos temporales y del sistema
+# ==========================================
 .DS_Store
 Thumbs.db
+*.log
+
+# ==========================================
+# Archivos de editores
+# ==========================================
+.vscode/
+.idea/
